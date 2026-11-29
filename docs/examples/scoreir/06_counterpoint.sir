@@ -1,0 +1,28 @@
+; 06_counterpoint.sir — the two counterpoint examples from the proposal,
+; one after the other, for testing rule checks on the slices() view.
+;
+;   bar 1 (2/4): FORBIDDEN  C-G -> D-A          fifth -> fifth (parallel fifths)
+;   bar 2 (3/4): allowed    C-E -> D-F -> E-G   third -> third -> third
+;
+; Voice 1 = upper, voice 2 = lower. Expected checker result:
+;   parallel fifths between @0 and @1/4 (voice 1 / voice 2)
+
+@0     tempo 1/4 = 100
+@0     meter 2/4
+@0     key C major
+@0     instr 1 Piano
+@0     instr 2 Piano
+
+; ---- bar 1: parallel fifths ----
+@0     1/4  1  G4          ; C4-G4: fifth (7 semitones)
+@0     1/4  2  C4
+@1/4   1/4  1  A4          ; D4-A4: fifth again -> violation
+@1/4   1/4  2  D4
+; ---- bar 2: parallel thirds ----
+@1/2   meter 3/4
+@1/2   1/4  1  E4          ; C4-E4: third (4)
+@1/2   1/4  2  C4
+@3/4   1/4  1  F4          ; D4-F4: third (3)
+@3/4   1/4  2  D4
+@1     1/4  1  G4          ; E4-G4: third (3)
+@1     1/4  2  E4

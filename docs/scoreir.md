@@ -1,0 +1,465 @@
+# Score IR — design
+
+Status: draft v0 · 2026-11-27 · implementation language: Rust
+
+The Score IR is the **low-level** representation of the pipeline:
+
+```
+source → AST → typed AST → Music IR → [lower] → Score IR → MIDI / audio / LilyPond / visualizer
+```
+
+It is a **flat, time-sorted list of lines**. Every back end reads it; nothing in it
+is specific to one back end. It has a text syntax (`.sir`) so it can be dumped,
+diffed, hand-written for tests, and read back.
+
+Example files: [`examples/scoreir/`](examples/scoreir/).
+
+Design rule: **keep only what a back end cannot recover.** Anything that can be
+derived (rests, bars, ties, tuplets, seconds, MIDI ticks) is *not* stored.
+
+---
+
+## 1. A first example
+
+Four bars, two voices. Bars 1–3 in 4/4, bar 4 in 3/4.
+
+```
+@0     tempo 1/4 = 100
+@0     meter 4/4
+@0     key C major
+@0     instr 1 Piano
+@0     instr 2 Piano
+@0     staff 1 "rightHand"
+@0     staff 2 "leftHand"
+
+; ---- bar 1 ----
+@0     1/4  1  C4
+@0     1    2  C3
+@1/4   1/4  1  D4
+@1/2   1/2  1  E4
+; ---- bar 2 ----
+@1     1/4  1  F4   vel=96
+@1     1    2  G2
+@5/4   1/4  1  E4
+@3/2   1/2  1  D4
+; ---- bar 3 ----
+@2     1/4  1  E4
+@2     1/2  2  C3
+@5/2   1/2  1  G4
+@5/2   1/2  2  G2
+; ---- bar 4 ----
+@3     meter 3/4
+@3     3/4  1  C5
+@3     3/4  2  C3
+@3     3/4  2  G3
+```
+
+### How to read a line
+
+```
+@1/4   1/4  1  D4
+ │      │   │  └── pitch: D in octave 4 (C4 = middle C)
+ │      │   └───── voice number
+ │      └───────── duration, in whole notes (1/4 = quarter note)
+ └──────────────── onset: time from the start of the piece, in whole notes
+```
+
+`@` means **"at"**. It is *elapsed time*, not a beat number: beat 1 of bar 1 is
+`@0` because no time has passed yet. In 4/4, beat *b* of bar *n* is
+`@(n−1) + (b−1)/4`; bar 2 starts at `@1`.
+
+Comments (`; …`) are ignored. The `---- bar n ----` comments above are for humans;
+the IR has no bars.
+
+---
+
+## 2. Line kinds
+
+There are exactly two kinds of line. Both start with an onset.
+
+### 2.1 Note
+
+```
+@<onset>  <dur>  <voice>  <pitch>  [vel=<0..127>]
+```
+
+| Field | Meaning |
+|---|---|
+| onset | when the note starts (whole notes from the start, ≥ 0) |
+| dur | how long it lasts (whole notes, > 0) |
+| voice | positive integer; one voice = one melodic line |
+| pitch | spelled pitch: letter, accidentals, octave — `C4`, `Eb4`, `F#3`, `Bbb2`, `C-1` |
+| vel | optional loudness, default `80` |
+
+### 2.2 Control
+
+A control line changes a setting **from its onset onwards**, until the next control
+line of the same kind replaces it.
+
+| Line | Meaning | Example |
+|---|---|---|
+| `tempo <unit> = <bpm>` | `bpm` beats of length `unit` per minute | `@0 tempo 1/4 = 120` |
+| `meter <n>/<d>` | time signature; `d` is a power of two (1, 2, 4, …, 64) | `@3 meter 3/4` |
+| `key <tonic> major\|minor` | key signature | `@0 key Eb major` |
+| `instr <voice> <instrument>` | which instrument plays a voice | see below |
+| `staff <voice> "<name>"` | which staff a voice is printed on | `@0 staff 3 "rightHand"` |
+| `pedal <voice> down\|up` | sustain pedal pressed / released | `@1/2 pedal 1 down` |
+| `dyn <voice> <0..127>` | loudness level of the voice from here on | `@1 dyn 2 100` |
+
+Instrument forms (the three cases of the old C++ `Control` node, plus drums):
+
+```
+@0  instr 1 Piano               ; named instrument from the instrument table
+@0  instr 2 gm 40               ; raw General MIDI program number
+@0  instr 3 sfz "strings.sfz"   ; custom SFZ file
+@0  instr 4 drums               ; percussion: pitch = General MIDI drum key
+```
+
+`tempo`, `meter` and `key` are **global** (all voices). `instr`, `staff`,
+`pedal` and `dyn` are per voice. A piece must have one `tempo`, one `meter` and
+one `key` at `@0`; a voice with no `instr` uses the back end's default instrument.
+
+**Meter denominators** are powers of two because that is all MIDI and standard
+notation can write (`4/4`, `6/8`, `3/2`; not `3/5`). The parser rejects others.
+
+**Staves.** Voices with the same staff name are printed on the same staff; the
+name is also the staff label. A voice with no `staff` line gets a staff of its
+own. Staff lines appear only at `@0` (a voice does not change staff mid-piece).
+Only notation back ends (LilyPond, the visualizer's lanes) read `staff`; MIDI
+and audio ignore it. See §12 for why lowering, not the back end, must decide this.
+
+**Pedal.** Each voice starts with the pedal up. `down` presses it; while it is
+down, notes keep sounding after their duration ends, until `up`. A `down` while
+the pedal is already down is a **re-pedal** (lift and press at the same instant),
+the usual way to clear the sound at a chord change. `up` while already up is an
+error. A pedal still down at the end of the piece is released at the end.
+Lowering writes the pedal lines for every voice inside a pedalled phrase; back
+ends merge identical pedal lines of voices that share an instrument (one MIDI
+CC 64 message, one LilyPond pedal mark).
+
+**Dynamics.** `dyn` sets a level that applies to everything the voice plays from
+that onset on, **including notes already sounding** (unlike `vel`, which is fixed
+when a note starts). Default `127` (no attenuation). A crescendo is a series of
+`dyn` lines; lowering samples a smooth ramp, e.g. once per sixteenth note.
+Audio back ends scale a voice's output by `dyn / 127`; the notation back end
+prints a mark (`pp` … `ff`) for an isolated level and a hairpin for a run of
+rising or falling levels. A voice with no `dyn` line prints no dynamics.
+
+**Drums.** In a `drums` voice the pitch is only a key number: `C2` (36) is a
+bass drum, `D2` (38) a snare, `F#2` (42) a closed hi-hat, per the General MIDI
+percussion map. Canonical spelling uses naturals and sharps. MIDI puts every
+drum voice on channel 10; LilyPond prints drum voices on a drum staff with the
+matching drum names (`bd`, `sn`, `hh`).
+
+---
+
+## 3. What is *not* in the IR, and where it comes from
+
+| Concept | Not stored because… | Recovered by |
+|---|---|---|
+| Rest | a gap in a voice *is* a rest | LilyPond back end fills gaps with `r` |
+| Chord | several notes, same onset, same voice | back ends group by (onset, voice) |
+| Barline | follows from `meter` lines | `bars()` view (§6) |
+| Tie across barline | a note is one logical event | LilyPond back end splits at barlines |
+| Tuplet | `1/12` is already a triplet eighth | LilyPond back end infers `\tuplet` from denominators |
+| Seconds | follow from `tempo` lines | `seconds()` view (§6) |
+| MIDI ticks / samples | back-end units | MIDI / audio back ends |
+| Source location | diagnostics come from type checker & Music IR | — |
+
+---
+
+## 4. Invariants
+
+A `.sir` file is **well-formed** when:
+
+1. **Sorted.** Lines are in non-decreasing onset order.
+2. **Canonical order at equal onset.** Controls first (`tempo`, `meter`, `key`,
+   then `instr`, `staff`, `pedal`, `dyn`, each kind by voice), then notes by
+   voice, then by pitch (low → high).
+3. **Positive durations.** Every note `dur > 0`.
+4. **One control per slot.** Exactly one `tempo`, `meter`, `key` at `@0`; at
+   most one global control of each kind per onset, and at most one per-voice
+   control of each kind per voice per onset. `staff` only at `@0`.
+5. **Voices are chord sequences.** Within one voice:
+   - notes with the same onset form a chord and must have the **same duration**
+     and **distinct pitches**;
+   - the next onset in that voice is **≥ the end of the previous chord**
+     (no overlapping notes inside a voice).
+6. **Levels.** `vel` and `dyn` in `0..=127`; `gm` program in `0..=127`.
+7. **Pedal state.** Per voice, `up` only while the pedal is down.
+
+Rule 5 is what makes a voice printable as a single LilyPond voice and checkable
+for counterpoint (one pitch, or one chord, per voice at any time). Music IR
+lowering guarantees it by the voice-splitting rule of §12.
+
+Numbers are printed **canonically**: rationals reduced (`2/4` → `1/2`), integers
+without `/1`. So `parse(print(s)) == s` and `print(parse(t)) == t` for canonical
+`t`, which makes golden tests a plain text diff.
+
+---
+
+## 5. Grammar
+
+```
+file     ::= line*
+line     ::= time ( note | control ) comment? NEWLINE
+           | comment? NEWLINE
+
+note     ::= rat  nat  pitch  ( 'vel=' nat )?
+control  ::= 'tempo' rat '=' nat
+           | 'meter' nat '/' pow2
+           | 'key'   pclass ( 'major' | 'minor' )
+           | 'instr' nat instrument
+           | 'staff' nat STRING
+           | 'pedal' nat ( 'down' | 'up' )
+           | 'dyn'   nat nat             ; voice, level 0..127
+instrument ::= IDENT                 ; Piano, Violin, … (instrument table)
+           | 'gm'  nat               ; 0..127
+           | 'sfz' STRING
+           | 'drums'
+pow2     ::= '1' | '2' | '4' | '8' | '16' | '32' | '64'
+
+time     ::= '@' rat
+rat      ::= nat ( '/' nat )?        ; den > 0
+pitch    ::= pclass octave
+pclass   ::= [A-G] ( '#'{1,2} | 'b'{1,2} )?
+octave   ::= '-'? DIGIT+
+comment  ::= ';' <anything to end of line>
+```
+
+Letters are uppercase and flats are lowercase `b`, so `Bb4` is unambiguous.
+Tokens are separated by spaces or tabs; alignment is cosmetic.
+
+---
+
+## 6. Derived views (computed, never stored)
+
+Functions over a `Score`, shared by every back end and by rule checks:
+
+| View | Returns | Used by |
+|---|---|---|
+| `voices(&s)` | notes grouped per voice, in order | LilyPond, visualizer |
+| `staves(&s)` | staff name → its voices, in first-appearance order | LilyPond staves, visualizer lanes |
+| `events(&s, v)` | per voice: chords in order, gaps filled with rests | LilyPond |
+| `bars(&s)` | `[(bar_no, start, len, meter)]` from `meter` lines | LilyPond barlines, bar checks |
+| `seconds(&s, t)` | score time → seconds via the `tempo` map | MIDI, audio, visualizer playhead |
+| `pedal_spans(&s, v)` | per voice: `[(down_at, up_at)]` | audio (note release), LilyPond pedal marks |
+| `levels(&s, v)` | per voice: `dyn` step function, default 127 | audio gain, MIDI CC 11, LilyPond marks/hairpins |
+| `slices(&s)` | at every onset in any voice: `(t, voice → pitch?)` | counterpoint checks (parallel fifths) |
+| `erase(&s)` | set of `(onset, midi, dur)` | equals Haskore's `⟦m⟧` (see §9) |
+
+`seconds` integrates piecewise: a whole note lasts `60 · 1/(unit · bpm)` seconds
+under `tempo unit = bpm` (quarter = 120 → whole note = 2 s).
+
+---
+
+## 7. Rust types
+
+Source of truth: `src/scoreir/mod.rs` (run `cargo doc --open`). Summary:
+
+```rust
+pub type Time = Ratio<u64>;          // whole notes; always reduced, never negative
+pub type Voice = u32;
+
+pub enum Letter { C, D, E, F, G, A, B }
+pub struct PitchClass { pub letter: Letter, pub acc: i8 }      // acc -2..=2
+pub struct Pitch { pub class: PitchClass, pub octave: i8 }     // C4 = middle C
+pub enum Mode { Major, Minor }
+pub struct Key { pub tonic: PitchClass, pub mode: Mode }
+pub enum Instrument { Named(String), Gm(u8), Sfz(String), Drums }
+
+pub struct Note { pub at: Time, pub dur: Time, pub voice: Voice, pub pitch: Pitch, pub vel: u8 }
+
+pub enum Line {
+    Note(Note),
+    Tempo { at: Time, unit: Time, bpm: u32 },
+    Meter { at: Time, num: u32, den: u32 },
+    Key   { at: Time, key: Key },
+    Instr { at: Time, voice: Voice, instrument: Instrument },
+    Staff { at: Time, voice: Voice, name: String },   // at == 0
+    Pedal { at: Time, voice: Voice, down: bool },
+    Dyn   { at: Time, voice: Voice, level: u8 },
+}
+
+pub struct Score { pub lines: Vec<Line> }             // file order
+```
+
+`u64` rationals: time is never negative, so a subtraction that would go below 0 is
+a bug and panics (`overflow-checks = true` in every profile). Compare before
+subtracting (`if a > b { a - b }`). Lowering of user programs should use the
+`checked_*` operations and report overflow as a compile error; panics are for
+internal bugs.
+
+### Module layout
+
+```
+src/scoreir/
+  mod.rs        types, Pitch::midi, Line::canonical_cmp, Score::sort_canonical
+  parse.rs      text → Score   (hand-written, line-oriented; errors carry line:col)
+  print.rs      Score → text   (canonical form)
+  validate.rs   §4 invariants  → Vec<Violation>
+  views.rs      §6 derived views
+tests/          round-trip + golden tests over docs/examples/scoreir/*.sir
+```
+
+No parser generator: each line is a few whitespace-separated tokens.
+
+---
+
+## 8. Lessons from the C++ prototype
+
+The old `backend/score.{hpp,cpp}` (`flatten`) was the stand-in for this IR.
+What changes and why:
+
+| Old (`TimedNote`) | Problem | New |
+|---|---|---|
+| times in **seconds**, tempo baked in | metric position lost; had to thread a second clock (`obeat`) to check bars; MIDI back end emits a fake fixed 120 bpm | times in **whole notes**; `tempo` lines; `seconds()` is a view |
+| pitch collapsed to **MIDI key** | spelling lost (Eb ≡ D#) — fatal for LilyPond | spelled `Pitch`; `midi()` derived |
+| sustain pedal computed **inside flatten** (note lengths stretched) | pedal invisible to notation and MIDI; note lengths falsified | `pedal` control line; audio derives release from `pedal_spans()` |
+| metric accent, staccato gate computed **inside flatten** | performance decisions hidden in the timing seam | not in v0 (§10); a later back-end-side `perform` pass |
+| `Barline` node checked during flatten | bar errors found only after running | bar check moves to the type checker (proposal §3.2); IR has no barlines |
+| voices only via a side function `flatten_voices`; visualizer grouped lanes by guessing from binding names (`leftHand`/`leftHand2`) | two code paths for the same walk; staff grouping guessed | voice number on every note; `staff` line records grouping |
+| instrument = id / gm / sfz on each note | repeated per note; no percussion | `instr` control line per voice, same three forms + `drums` |
+
+Reusable directly from the old project:
+
+- **Instrument table** (`core/instrument.cpp`: name → GM program → `.sfz` path),
+  ported to a Rust `const` table; `Instrument::Named` resolves through it.
+- **MIDI writer** logic (`backend/midi.cpp`: 480 TPQN, channel-per-instrument,
+  program changes) — but emit real tempo meta events from `tempo` lines.
+- **Audio** (`backend/audio.cpp`): sfizz via its C API (`sfizz.h`, prebuilt
+  static libs in `third_party/libs/sfizz/linux`), TinySoundFont fallback
+  (`tsf.h`), miniaudio for WAV encode + playback. In Rust: compile `miniaudio.h`
+  and `tsf.h` implementation units with the `cc` crate in `build.rs`, link the
+  sfizz/absl archives (needs `libstdc++`), bind with `bindgen` or hand-written
+  `extern "C"` declarations.
+- **Visualizer** (raylib prebuilt) reads `voices()` + `seconds()`.
+- **LilyPond** needs no linking. The back end only writes `.ly` text, which is
+  platform-independent; rendering that text to PDF/SVG runs the external
+  `lilypond` program, which has official builds for Linux, macOS and Windows.
+
+---
+
+## 9. Correctness link to the proposal
+
+`erase` forgets voices, spelling and velocity:
+
+```
+erase(s) = { (at, pitch.midi(), dur) | Note{at, dur, pitch, ..} ∈ s }
+```
+
+The lowering correctness statement is then
+
+```
+erase(lower(m)) = ⟦m⟧
+```
+
+where `⟦·⟧` is the Haskore-style performance semantics of `outline.tex` §2.1.
+This is a concrete theorem for the formal core and a property test in Rust
+(random Music IR → lower → erase vs. direct `⟦·⟧`).
+
+---
+
+## 10. Deferred (not in v0)
+
+Add only when a back end needs it, each as one new control kind or one optional
+note field:
+
+| Feature | Likely form |
+|---|---|
+| Articulation (staccato, accent) | note field `art=staccato` |
+| Grace notes | note with `dur=0` + `grace` flag |
+| Pan (stereo position) | `@t pan <voice> <0..127>` |
+| Pitch bend (bends, glissando, microtones) | `@t bend <voice> <cents>` |
+| Lyrics / rehearsal marks | `@t lyric <voice> "text"`, `@t mark "A"` |
+
+Not planned: MIDI-only data with no musical meaning across back ends
+(SysEx, bank select, aftertouch, release velocity, MPE). See §11.
+
+---
+
+## 11. Mapping to MIDI
+
+The IR describes a **score**, MIDI describes a **performance**; the IR covers the
+MIDI features music needs, not all of MIDI.
+
+| Score IR | MIDI (Standard MIDI File) |
+|---|---|
+| note `at dur voice pitch vel` | note-on / note-off, key = `pitch.midi()`, velocity = `vel` |
+| `tempo unit = bpm` | tempo meta event (µs per quarter = `60e6 / (bpm · unit · 4)`) |
+| `meter n/d` | time signature meta event (`d` power of two, so exact) |
+| `key T major\|minor` | key signature meta event (sharps/flats count + mode) |
+| `instr v gm n` / named | program change on the voice's channel |
+| `instr v drums` | channel 10, no program change |
+| `staff v "name"` | track name meta event |
+| `pedal v down\|up` | CC 64 = 127 / 0 (re-pedal: 0 then 127 at the same tick) |
+| `dyn v level` | CC 11 (expression) = `level` |
+| — | pan, pitch bend, modulation, aftertouch, bank select, SysEx: not emitted |
+
+Time converts at 480 ticks per quarter: `tick = round(at · 4 · 480)`.
+Channels: one per (instrument) group of voices, drums on channel 10; more than
+15 melodic instruments is a back-end error.
+
+---
+
+## 12. Voice and staff allocation (done by lowering)
+
+Lowering from Music IR assigns voice numbers and staff names with fixed rules.
+No heuristics, no guessing from pitch range.
+
+### 12.1 The problem
+
+One hand of a piano part often plays two lines at once: a melody moving over a
+held note.
+
+```
+rightHand = (e'4 f'4 g'4 a'4) :=: (c'2 c'2)
+leftHand  = c1
+main      = rightHand :=: leftHand
+```
+
+Treating each top-level `:=:` branch as one voice is not enough: `rightHand`
+would hold E (1/4) and C (1/2) starting together, then F starting while C still
+sounds — overlapping notes in one voice, which breaks invariant 5.
+
+### 12.2 Voice rule
+
+Walk the Music IR; the root gets voice 1.
+
+- **Top-level `:=:`**: each branch gets a new voice number, in order.
+- **Inner `:=:` that is a chord** — every branch is a single note and all have
+  the same duration (`c'4 :=: e'4 :=: g'4`): stays one voice, emitted as notes
+  with the same onset.
+- **Any other inner `:=:`**: split. The **first branch keeps the parent's voice
+  number**; every other branch gets a new voice number.
+- **`:+:`**: both sides stay in the current voice.
+
+For the example: voice 1 = melody E F G A, voice 2 = left hand C, voice 3 = held
+C C. The rule is deterministic, so the same program always gets the same voice
+numbers (golden tests stay stable).
+
+### 12.3 Staff rule
+
+- Each **top-level `:=:` branch** starts a staff.
+- Every voice split out of a branch (§12.2) **inherits that branch's staff**.
+- **Staff name**: the source binding name of the branch when it is a plain
+  identifier (`rightHand`), otherwise `"staff1"`, `"staff2"`, … in order.
+
+For the example:
+
+```
+@0  staff 1 "rightHand"
+@0  staff 2 "leftHand"
+@0  staff 3 "rightHand"
+```
+
+The printed piano score then has two staves: treble with voices 1 (stems up) and
+3 (stems down), bass with voice 2.
+
+### 12.4 Why the IR must record staves
+
+The LilyPond back end sees only voice numbers. Without `staff` lines it cannot
+tell that voices 1 and 3 share a staff and would print three staves; guessing
+from pitch range fails whenever the hands cross. Lowering *knows* the grouping
+(voice 3 came out of `rightHand`), and by the design rule — keep only what a back
+end cannot recover — that knowledge must be written into the IR.

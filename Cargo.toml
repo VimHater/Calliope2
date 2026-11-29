@@ -1,0 +1,12 @@
+[package]
+name = "calliope"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+num-rational = { version = "0.4", default-features = false, features = ["std"] }
+
+# Time is unsigned: a subtraction that would go negative must panic, not wrap.
+# Rust only checks integer overflow in debug builds by default.
+[profile.release]
+overflow-checks = true

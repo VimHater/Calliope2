@@ -1,0 +1,469 @@
+# Targets — implementation plan
+
+Status: plan · 2026-11-28 · depends on: [`scoreir.md`](scoreir.md)
+
+A **target** turns a well-formed Score IR into an output. Every target reads only
+the Score IR and its derived views (`scoreir.md` §6); none sees the Music IR or the
+source program. So all targets can be built and tested **from hand-written `.sir`
+files** (`docs/examples/scoreir/`) before the front end exists.
+
+```
+                      ┌─► midi      → .mid
+Score IR ──► perform ─┼─► audio     → .wav / live playback ──► visualizer (window)
+   │                  │
+   └──────────────────┴─► lilypond  → .ly  ──(lilypond binary)──► .pdf / .svg / .png
+```
+
+---
+
+## 1. Targets and phases
+
+| Phase | Target | Output | Native code | Main difficulty |
+|---|---|---|---|---|
+| 0 | Score IR core | `.sir` | — | (prerequisite: parse, print, validate, views) |
+| 1 | `perform` + instrument table | — (shared layer) | — | overlapping same-key notes |
+| 1 | **MIDI** | `.mid` | — | channel allocation |
+| 2 | **LilyPond** | `.ly` (+ `.pdf`/`.svg`/`.png` if `lilypond` is installed) | — | spelling durations into notatable values |
+| 3 | **Audio** | `.wav`, live playback | miniaudio, tsf, sfizz | FFI, sample-accurate events, dynamics per voice |
+| 4 | **Visualizer** | window | raylib | sync to the audio playhead |
+| later | MusicXML export, video export | `.musicxml`, `.mp4` | — / ffmpeg | — |
+
+Order rationale: phases 1–2 are pure Rust (no C toolchain, fast tests). MIDI comes
+first because it is the smallest target and is audible in any player, so it checks
+the whole chain early. LilyPond is pure Rust but the hardest algorithm. Native audio
+comes after the shared layers are stable, so FFI work does not churn.
+
+---
+
+## 2. Code layout
+
+```
+src/
+  scoreir/                 (exists)
+  targets/
+    mod.rs                 TargetError, Target enum, dispatch by file extension
+    instruments.rs         instrument table: name → GM program → SSO .sfz path
+    perform.rs             Score → Performance (shared by midi + audio)
+    midi.rs                Performance → SMF bytes
+    lilypond/
+      mod.rs               Score → .ly text, run the lilypond binary
+      pitch.rs             spelled pitch → LilyPond name (C4 → c', Eb4 → ees')
+      rhythm.rs            durations → note values, ties, dots, tuplets
+      dynamics.rs          levels() → marks and hairpins
+    audio/                 [feature "audio"]
+      mod.rs               render(), write_wav(), Playback
+      ffi.rs               extern "C" declarations (shim + tsf + sfizz)
+      synth.rs             trait Synth; TsfSynth, SfizzSynth
+      mix.rs               render units, gain, limiter
+  bin/
+    calliope.rs            CLI: input .sir → output picked by extension
+native/
+  audio_shim.c             tiny C API over miniaudio (encoder + device)
+  tsf_impl.c               #define TSF_IMPLEMENTATION
+  miniaudio_impl.c         #define MINIAUDIO_IMPLEMENTATION
+third_party/               copied from the C++ prototype (headers + prebuilt libs)
+build.rs                   compiles native/*.c with `cc`, links sfizz (feature "audio")
+```
+
+**Cargo features.** `audio` (miniaudio + tsf + sfizz) and `visual` (raylib) are off
+by default. `cargo test` without features builds no C code and needs no prebuilt
+libraries. The CLI enables both.
+
+**No `bindgen`.** miniaudio's structs (`ma_device_config` and friends) are large
+and version-dependent, so Rust does not bind them. Instead `native/audio_shim.c`
+exposes ~6 plain functions (open/close a device with a pull callback, write a WAV
+from an `f32` buffer). tsf and sfizz have small, plain C APIs (~10 functions each,
+see the old `backend/audio.cpp`), declared by hand in `ffi.rs`.
+
+---
+
+## 3. Shared layers
+
+### 3.1 Instrument table (`instruments.rs`)
+
+Port of the prototype's 16-entry table (Piano … Bassoon): name, GM program,
+`.sfz` path relative to the Sonatina Symphonic Orchestra (SSO) root.
+
+```rust
+pub struct InstrumentInfo { pub name: &'static str, pub gm: u8, pub sfz: &'static str }
+pub fn lookup(name: &str) -> Option<&'static InstrumentInfo>;
+
+pub enum Resolved { Gm(u8), Sfz(PathBuf), Drums }
+pub fn resolve(i: &Instrument, opts: &ResolveOptions) -> Result<Resolved, TargetError>;
+```
+
+An unknown `Named` instrument is an error here (the Score IR deliberately does not
+check names). A voice with no `instr` line resolves to `Piano`.
+
+### 3.2 Performance (`perform.rs`)
+
+The Score IR is a *score*; MIDI and audio both need a *performance*: note-on/off
+events per channel. `perform` builds it once.
+
+```rust
+pub struct Performance {
+    pub groups: Vec<Group>,             // one per channel / synth
+    pub events: Vec<PerfEvent>,         // sorted by (at, order); at in score time
+}
+pub struct Group { pub resolved: Resolved, pub voices: Vec<Voice>, pub name: String }
+pub struct PerfEvent { pub at: Time, pub group: usize, pub kind: PerfKind }
+pub enum PerfKind {
+    NoteOff { key: u8 },                // sorts before NoteOn at equal time
+    NoteOn  { key: u8, vel: u8 },
+    Pedal   { down: bool },
+    Level   { voice: Voice, level: u8 },
+}
+```
+
+Events stay in **score time** (`Time`, whole notes). MIDI converts to ticks and
+writes tempo events (MIDI has its own tempo map); audio converts to samples with
+`TempoMap`. Neither re-derives anything from the Score IR.
+
+Rules `perform` enforces, so targets don't each re-solve them:
+
+| Situation | Handling |
+|---|---|
+| Note-off and note-on at the same time | off first, so repeated notes re-strike |
+| Two voices of one group play the same key overlapping | reference-count per (group, key): one note-on, one note-off when the last ends; a new onset while sounding = off + on (re-strike) |
+| `vel=0` | dropped (MIDI note-on velocity 0 means note-off) |
+| `pitch.midi()` outside `0..=127` | `TargetError::PitchOutOfRange` naming the note |
+| Re-pedal (`down` while down) | `Pedal{down:false}` then `Pedal{down:true}` at the same time |
+| Pedal lines identical across voices of a group | merged into one event |
+
+**Grouping.** Voices with the same resolved instrument share a group, *unless*
+their `dyn` levels differ (see §6.3); drum voices always form one group.
+
+---
+
+## 4. MIDI (`midi.rs`) — phase 1
+
+Pure Rust, no dependency. Standard MIDI File **format 1**:
+
+- **Track 0 (conductor):** tempo meta (µs per quarter = `60e6 / (bpm · unit · 4)`),
+  time-signature meta (`dd = log2(den)`, exact because `den` is a power of two),
+  key-signature meta (`Key::fifths`, mode). This fixes the prototype, which baked
+  tempo into note lengths and wrote a constant 120 bpm.
+- **One track per group:** track name (staff name of its first voice), program
+  change, notes, CC 64 (pedal), CC 11 (level).
+- **Ticks:** 480 per quarter, `tick = round(at · 1920)`. Exact for every duration
+  whose denominator divides 1920 (all of 1/64, triplets, quintuplets); others round
+  to the nearest tick.
+- **Channels:** groups get channels 0–15 skipping 9 (0-based); drums on 9. More
+  than 15 melodic groups: groups with the same program share a channel, else
+  `TargetError::TooManyChannels`.
+
+```rust
+pub struct MidiOptions { pub ticks_per_quarter: u16 }      // default 480
+pub fn write(score: &Score, opts: &MidiOptions) -> Result<Vec<u8>, TargetError>;
+```
+
+**Tests.** Golden bytes for 2–3 tiny scores. For every example: a small SMF reader
+(test-only, ~80 lines) reads the bytes back; the (onset, key, duration) set must
+equal `views::erase(score)` after tick rounding.
+
+---
+
+## 5. LilyPond (`lilypond/`) — phase 2
+
+Produces `.ly` text. If the `lilypond` program is on `PATH`, the CLI can also run
+it to get `.pdf`/`.svg`/`.png` (official builds exist for Linux, macOS, Windows);
+otherwise it writes the `.ly` and says so.
+
+```rust
+pub struct LyOptions { pub title: Option<String> }
+pub fn write(score: &Score, opts: &LyOptions) -> Result<String, TargetError>;
+pub fn render(ly: &Path, format: LyFormat) -> Result<PathBuf, TargetError>;  // runs lilypond
+```
+
+### 5.1 Structure
+
+- One `\new Staff` per entry of `views::staves()`; voices on a staff become
+  `\new Voice` with `\voiceOne`, `\voiceTwo`, … (stems up/down).
+- `drums` voices: `\new DrumStaff \drummode { … }` with names from a GM key table
+  (`36 → bd`, `38 → sn`, `42 → hh`, …).
+- **Clef** is not in the IR: pick treble if the staff's median pitch ≥ `C4`, else
+  bass.
+- Global `tempo` / `meter` / `key` lines → `\tempo 4 = 120`, `\time 3/4`,
+  `\key ees \major` at their onsets, emitted in every staff.
+
+### 5.2 Pitch (`pitch.rs`)
+
+Absolute mode, Dutch names (LilyPond's default): `C4 → c'`, `Eb4 → ees'`,
+`F#3 → fis`, `Bbb2 → beses,`. Spelling comes straight from the IR, so no
+enharmonic guessing.
+
+### 5.3 Rhythm (`rhythm.rs`) — the hard part
+
+**The problem.** The IR stores any rational duration at any onset (`5/8`,
+`1/12`, …). Printed music only has fixed symbols:
+
+| Symbol | Length (whole notes) |
+|---|---|
+| whole … 64th | 1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64 |
+| dot / double dot | adds half / half + quarter: dotted quarter = 3/8, double-dotted quarter = 7/16 |
+| tie `~` | joins symbols into one sound: half tied to eighth = 5/8 |
+| tuplet bracket | squeezes notes: `\tuplet 3/2` = 3 eighths in the time of 2, each 1/12 |
+
+`views::events(v)` gives each voice as chords and rests. Three steps turn them into
+symbols, in this order.
+
+**Beats.** From the meter in force: simple meters (`2/4`, `3/4`, `4/4`, …) have a
+beat of `1/den`; compound meters (`6/8`, `9/8`, `12/8`: `num` divisible by 3,
+`num > 3`, `den ≥ 8`) have a beat of `3/den` (a dotted quarter in `6/8`).
+
+#### Step 1: cut at barlines
+
+A note cannot cross a barline in print. Using `views::bars()`, an event crossing a
+barline is cut in two: tied (`~`) for notes, two separate rests for rests.
+
+```
+4/4, IR:  @3/4  1/2  1  B5          ; ends @5/4, bar 2 starts @1
+print:    b''4~ | b''4
+```
+
+#### Step 2: tuplets
+
+A duration whose denominator has an odd factor `q > 1` (`1/12 = 1/(4·3)`: `q = 3`;
+`1/20`: `q = 5`) cannot be written with plain symbols. Such events are wrapped in a
+tuplet bracket `\tuplet q/p { … }`, `p` = largest power of two `< q`, and their
+durations are scaled by `q/p` so they become plain values.
+
+**Finding the bracket span.** Try candidate spans in order and take the first that
+works:
+
+1. one beat,
+2. two beats (starting on an odd beat: beats 1–2, 3–4, …),
+3. the whole bar.
+
+A span *works* when no event crosses its start or end, and after scaling by `q/p`
+every event inside is a sum of powers of two. All events in the span go inside the
+bracket.
+
+```
+IR:     @0     1/12  1  E5           ; three notes filling beat 1
+        @1/12  1/12  1  F#5
+        @1/6   1/12  1  G5
+span:   beat 1 works; q = 3, p = 2; 1/12 · 3/2 = 1/8
+print:  \tuplet 3/2 { e''8 fis'' g'' }
+```
+
+Half-note triplets in `4/4` (three notes of `1/6`) fail at span 1, because the
+middle note `@1/6 → @1/3` crosses the beat-2 boundary `@1/4`. Span 2 (beats 1–2,
+`@0 → @1/2`) works: `1/6 · 3/2 = 1/4`, so `\tuplet 3/2 { c'4 d' e' }`.
+
+Quintuplets work the same way: five notes of `1/20` in one beat → `q = 5`, `p = 4`,
+`1/20 · 5/4 = 1/16` → `\tuplet 5/4 { …16 }`.
+
+Not handled: different odd factors in one span (a triplet nested in a
+quintuplet), and tuplets crossing a barline. Both → `TargetError::Unnotatable`.
+
+#### Step 3: split into symbols
+
+After step 2 every duration is a sum of powers of two. Each one is written with as
+few symbols as possible, by two rules:
+
+1. **Largest symbol that fits**, with up to two dots: `3/8 → 4.`, `7/16 → 4..`,
+   `5/8 → 2~8`.
+2. **Keep beats visible:** outside tuplet brackets, a note may cross a beat
+   boundary only if it starts on a beat; otherwise it is split at the beat and
+   tied.
+
+```
+4/4, IR:  @0    3/8  1  A4           ; starts on a beat        → a'4.
+          @1/8  1/4  1  A4           ; off the beat, crosses @1/4 → a'8~ a'8 (not a'4)
+```
+
+Rule 2 is a style choice (some editors print the off-beat quarter as one symbol);
+it lives in one function so it can change. Rests follow the same rules without
+ties.
+
+#### Worked example
+
+IR, `4/4`, one voice:
+
+```
+@0     1/12  1  E5
+@1/12  1/12  1  F#5
+@1/6   1/12  1  G5
+@1/4   3/8   1  A5        ; beat 2
+                          ; gap @5/8 → @3/4 = rest 1/8
+@3/4   1/2   1  B5        ; crosses the barline
+```
+
+1. Barline: B5 → `1/4` tied to `1/4` in bar 2.
+2. Tuplet: beat 1 holds `1/12`s → `\tuplet 3/2 { e''8 fis'' g'' }`.
+3. Symbols: A5 `3/8` on a beat → `a''4.`; gap → `r8`; B5 → `b''4~ | b''4`.
+
+```lilypond
+\tuplet 3/2 { e''8 fis'' g'' } a''4. r8 b''4~ | b''4 …
+```
+
+Bar 1 sums to `1/4 + 3/8 + 1/8 + 1/4 = 1`.
+
+#### Why this is in the back end
+
+The IR keeps the *sound* ("B5 lasts 1/2 from @3/4"); ties, dots and brackets are
+how one target *draws* it, and MIDI and audio do not care. Steps 1–3 are pure
+functions over `(onset, duration)` lists, unit-tested without LilyPond installed.
+
+### 5.4 Dynamics and pedal
+
+- `views::levels(v)`: an isolated level → mark by table (`≤ 31 pp`, `≤ 47 p`,
+  `≤ 63 mp`, `≤ 79 mf`, `≤ 95 f`, `> 95 ff`); a run of ≥ 3 strictly rising
+  (falling) levels → `\<` (`\>`) from its first to its last step, mark at the end.
+- `views::pedal_spans(v)` → `\sustainOn` / `\sustainOff`, printed only on the
+  lowest staff of voices sharing an instrument.
+
+**Tests.** Golden `.ly` per example. An integration test runs `lilypond` on each
+golden file and checks the exit code; it is skipped when `lilypond` is not
+installed.
+
+---
+
+## 6. Audio (`audio/`) — phase 3, feature `audio`
+
+### 6.1 Pipeline
+
+```
+Performance ──► render units ──► Synth per unit ──► mix (gain, limiter) ──► f32 stereo
+                                                                             ├─► WAV (shim encoder)
+                                                                             └─► device (shim callback)
+```
+
+```rust
+pub struct AudioOptions { pub sample_rate: u32, pub sso_dir: Option<PathBuf>, pub sf2: Option<PathBuf> }
+pub struct Pcm { pub sample_rate: u32, pub frames: Vec<[f32; 2]> }
+pub fn render(score: &Score, opts: &AudioOptions) -> Result<Pcm, TargetError>;
+pub fn write_wav(pcm: &Pcm, path: &Path) -> Result<(), TargetError>;
+pub fn play(score: &Score, opts: &AudioOptions) -> Result<Playback, TargetError>;
+```
+
+### 6.2 Synths
+
+```rust
+trait Synth {
+    fn note_on(&mut self, channel: u8, key: u8, vel: u8);
+    fn note_off(&mut self, channel: u8, key: u8);
+    fn cc(&mut self, channel: u8, cc: u8, value: u8);
+    fn render(&mut self, out: &mut [[f32; 2]]);   // any length
+    fn active_voices(&self) -> usize;              // for the release tail
+}
+```
+
+| Synth | Used for | Notes |
+|---|---|---|
+| `SfizzSynth` | named instruments with an SSO `.sfz`, `sfz "…"` | one instrument per instance; `sfizz_send_cc` for CC 64 |
+| `TsfSynth` | `gm n`, drums, named instruments without SSO | one instance, **one MIDI channel per voice**: tsf handles CC 64 (sustain) and CC 11 (expression) per channel natively |
+
+**Sample accuracy.** The prototype rendered fixed blocks and moved every tsf event
+to the block start (~12 ms jitter). Here the renderer splits each block at event
+times: render up to the event, apply it, continue. sfizz also takes a per-event
+sample delay.
+
+**Release tail.** After the last note-off, keep rendering until
+`active_voices() == 0`, capped at 10 s (as in the prototype).
+
+### 6.3 Dynamics per voice
+
+`dyn` is per voice, but an sfizz instance plays all voices of its instrument, and
+SSO patches generally do not respond to CC 11. So for sfizz:
+
+- **render unit** = voices with the same `.sfz` *and* the same `levels()` step
+  function (usually: all voices of one instrument);
+- each unit gets its own sfizz instance; the mixer applies `level / 127` as gain,
+  ramped over ~5 ms at each step to avoid clicks.
+
+tsf needs none of this: CC 11 per channel.
+
+Cost: each sfizz instance preloads its samples. Pieces where every voice has its
+own dynamics will use more memory; measure on a real piece before optimising.
+
+### 6.4 Mixing and output
+
+Sum all units, then a peak limiter (prototype: hard clip at ±1; plan: same, plus
+an optional `--normalize`). WAV: 32-bit float stereo via the shim.
+
+**Live playback** (`Playback`): render on a background thread into a growing
+buffer; the device callback (shim) reads from it via an atomic cursor. Pause =
+callback outputs silence; seek = move the cursor (waits if not yet rendered).
+Same design as the prototype's `play_start` / `playback_seek`, which worked.
+
+### 6.5 Native build (`build.rs`)
+
+- `cc` compiles `native/miniaudio_impl.c`, `native/tsf_impl.c`,
+  `native/audio_shim.c`.
+- Linux: link the sfizz + absl static archives from `third_party/libs/sfizz/linux`
+  inside `-Wl,--start-group … --end-group` (circular dependencies, as in the
+  prototype's CMake) plus `stdc++`, `pthread`, `dl`, `m`.
+- Windows (MSVC): `sfizz.lib` + copy `sfizz.dll` next to the binary. Second
+  priority after Linux.
+
+### 6.6 Sound files
+
+- SSO library (2.6 GB): not in the repo. Found via `--sso-dir`, then an
+  environment variable, then a default path. Missing SSO → those instruments fall
+  back to tsf with their GM program, with a warning.
+- Fallback GM `.sf2` (308 KB, `VintageDreamsWaves-v2.sf2` from the FluidSynth
+  repo): embed with `include_bytes!` and load with `tsf_load_memory`, so audio
+  always works with zero setup — **after checking its license allows it**.
+
+**Tests.** Render each example to PCM with the tsf fallback only (deterministic):
+check length (= `seconds(end)` + tail), that onsets produce energy at the expected
+sample positions, and no NaN / clipping. No golden audio files.
+
+---
+
+## 7. Visualizer — phase 4, feature `visual`
+
+Separate binary (`src/bin/calliopev.rs`), raylib via hand-written bindings (plain
+C structs). Reads `views::staves()` for lanes, `views::voices()` for notes,
+`TempoMap` for x-positions, `Playback` for the playhead. Port the prototype's two
+modes (DAW lanes, falling-notes piano) and transport keys. Planned in detail when
+phase 3 is done.
+
+---
+
+## 8. CLI (`src/bin/calliope.rs`)
+
+Until the front end exists, input is a `.sir` file. Output chosen by extension:
+
+| `-o` | Target |
+|---|---|
+| `.sir` | canonical print (`scoreir::print`) |
+| `.mid` / `.midi` | MIDI |
+| `.ly` | LilyPond text |
+| `.pdf` / `.svg` / `.png` | LilyPond text, then the `lilypond` program |
+| `.wav` | audio render |
+| none | live playback |
+
+Every command first runs `scoreir::validate` and stops with its violations, so
+targets can assume a well-formed score.
+
+---
+
+## 9. Errors
+
+```rust
+pub enum TargetError {
+    Invalid(Vec<Violation>),              // score not well-formed
+    UnknownInstrument(String),
+    PitchOutOfRange { at: Time, voice: Voice, pitch: Pitch },
+    TooManyChannels(usize),
+    Unnotatable { at: Time, voice: Voice },
+    LilypondNotFound,
+    Lilypond { status: i32, stderr: String },
+    Synth(String),                        // sfizz/tsf load failure
+    Io(std::io::Error),
+}
+```
+
+---
+
+## 10. Open decisions
+
+1. **Piano grand staff.** Should two staves of one piano print joined (brace,
+   shared pedal)? The IR does not say which staves form one instrument. Options:
+   infer (consecutive staves whose voices are all the same `Named` keyboard
+   instrument), or add an IR line. Proposal: infer for now.
+2. **Windows.** Linux only until phase 3 works, then MSVC?
+3. **Fallback SF2 license** before embedding it.

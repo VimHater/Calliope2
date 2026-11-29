@@ -1,0 +1,10 @@
+; 91_parse_error.sir — does NOT parse. The parser must stop at the first
+; error and report it with line:column. Expected:
+;
+;   91_parse_error.sir:8:16: error: meter denominator must be a power of two
+;   (1, 2, 4, 8, 16, 32, 64), got 5
+
+@0     tempo 1/4 = 120
+@0     meter 3/5
+@0     key C major
+@0     1/4  1  C4
