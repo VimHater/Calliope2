@@ -4,18 +4,18 @@
 //! A [`Score`] is a list of [`Line`]s. Times are exact rationals in whole notes
 //! from the start of the piece ([`Time`]); pitches keep their spelling
 //! ([`Pitch`]). Anything a back end can derive (rests, bars, ties, tuplets,
-//! seconds) is not stored; see [`views`].
+//! seconds) is not stored; back ends compute it (`crate::targets`).
 //!
 //! Text form (`.sir`): [`parse()`] reads it, [`print()`] writes the canonical form.
 //! [`validate()`] checks the invariants of `docs/scoreir.md` §4.
 
 use num_rational::Ratio;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 pub mod parse;
 pub mod print;
 pub mod validate;
-pub mod views;
 
 pub use parse::{ParseError, ParseErrorKind, parse, parse_with_lines};
 pub use print::print;
@@ -370,6 +370,19 @@ impl Score {
     /// All note lines, in file order.
     pub fn notes(&self) -> impl Iterator<Item = &Note> {
         self.lines.iter().filter_map(Line::as_note)
+    }
+
+    /// Notes of each voice in onset order (equal onsets keep file order).
+    /// Voices with no notes are absent.
+    pub fn voices(&self) -> BTreeMap<Voice, Vec<&Note>> {
+        let mut out: BTreeMap<Voice, Vec<&Note>> = BTreeMap::new();
+        for n in self.notes() {
+            out.entry(n.voice).or_default().push(n);
+        }
+        for notes in out.values_mut() {
+            notes.sort_by_key(|n| n.at);
+        }
+        out
     }
 
     /// End of the piece: the latest note end, or `0` with no notes.

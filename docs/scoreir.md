@@ -159,10 +159,10 @@ matching drum names (`bd`, `sn`, `hh`).
 |---|---|---|
 | Rest | a gap in a voice *is* a rest | LilyPond back end fills gaps with `r` |
 | Chord | several notes, same onset, same voice | back ends group by (onset, voice) |
-| Barline | follows from `meter` lines | `bars()` view (§6) |
+| Barline | follows from `meter` lines | `bars()` in `targets::notation` (§6) |
 | Tie across barline | a note is one logical event | LilyPond back end splits at barlines |
 | Tuplet | `1/12` is already a triplet eighth | LilyPond back end infers `\tuplet` from denominators |
-| Seconds | follow from `tempo` lines | `seconds()` view (§6) |
+| Seconds | follow from `tempo` lines | `seconds()` in `targets::perform` (§6) |
 | MIDI ticks / samples | back-end units | MIDI / audio back ends |
 | Source location | diagnostics come from type checker & Music IR | — |
 
@@ -232,24 +232,34 @@ Tokens are separated by spaces or tabs; alignment is cosmetic.
 
 ---
 
-## 6. Derived views (computed, never stored)
+## 6. Derived information (computed by consumers, never stored)
 
-Functions over a `Score`, shared by every back end and by rule checks:
+The IR module holds only data and its rules: the types, `parse`, `print`,
+`validate`, and the accessors the rules need (`Note::end`, `Line::at`,
+`Score::notes`, `Score::voices`, `Score::end`, `Score::sort_canonical`).
 
-| View | Returns | Used by |
+Everything else a consumer wants (seconds, bars, rests, pedal spans, ...) is an
+*interpretation* of the score and lives with the code that interprets it. Such
+functions make choices (where rests are cut, how a re-pedal maps to spans) that
+can change without changing the format.
+
+| Function | Returns | Lives in |
 |---|---|---|
-| `voices(&s)` | notes grouped per voice, in order | LilyPond, visualizer |
-| `staves(&s)` | staff name → its voices, in first-appearance order | LilyPond staves, visualizer lanes |
-| `events(&s, v)` | per voice: chords in order, gaps filled with rests | LilyPond |
-| `bars(&s)` | `[(bar_no, start, len, meter)]` from `meter` lines | LilyPond barlines, bar checks |
-| `seconds(&s, t)` | score time → seconds via the `tempo` map | MIDI, audio, visualizer playhead |
-| `pedal_spans(&s, v)` | per voice: `[(down_at, up_at)]` | audio (note release), LilyPond pedal marks |
-| `levels(&s, v)` | per voice: `dyn` step function, default 127 | audio gain, MIDI CC 11, LilyPond marks/hairpins |
-| `slices(&s)` | at every onset in any voice: `(t, voice → pitch?)` | counterpoint checks (parallel fifths) |
-| `erase(&s)` | set of `(onset, midi, dur)` | equals Haskore's `⟦m⟧` (see §9) |
+| `Score::voices()` | notes grouped per voice, in onset order | IR (`scoreir`) |
+| `TempoMap`, `seconds(&s, t)` | score time → seconds via the `tempo` lines | `targets::perform` |
+| `pedal_spans(&s, v)` | per voice: `[(down_at, up_at)]` | `targets::perform` |
+| `levels(&s, v)` | per voice: `dyn` step function, default 127 | `targets::perform` |
+| `staves(&s)` | staff name → its voices | `targets::notation` |
+| `events(&s, v)` | per voice: chords in order, gaps filled with rests | `targets::notation` |
+| `bars(&s)` | `[(bar_no, start, len, meter)]` from `meter` lines | `targets::notation` |
+| `slices(&s)` | at every onset in any voice: `(t, voice → pitches)` | `analysis` |
+| `erase(&s)` | set of `(onset, midi, dur)` | `analysis` (see §9) |
 
 `seconds` integrates piecewise: a whole note lasts `60 · 1/(unit · bpm)` seconds
 under `tempo unit = bpm` (quarter = 120 → whole note = 2 s).
+
+The `.sir` text has no functions or definitions either: abstraction belongs to the
+source language and the Music IR, and the Score IR is their fully expanded result.
 
 ---
 
@@ -294,11 +304,12 @@ internal bugs.
 
 ```
 src/scoreir/
-  mod.rs        types, Pitch::midi, Line::canonical_cmp, Score::sort_canonical
+  mod.rs        types, Pitch::midi, Line::canonical_cmp, Score::{voices, sort_canonical}
   parse.rs      text → Score   (hand-written, line-oriented; errors carry line:col)
   print.rs      Score → text   (canonical form)
   validate.rs   §4 invariants  → Vec<Violation>
-  views.rs      §6 derived views
+src/analysis.rs erase, slices  (§6, §9)
+src/targets/    perform.rs, notation.rs: back-end interpretations (§6, targets.md)
 tests/          round-trip + golden tests over docs/examples/scoreir/*.sir
 ```
 

@@ -1,0 +1,249 @@
+//! The `calliope` binary, run as a process.
+
+use calliope::scoreir::parse;
+use calliope::targets::midi::{MidiOptions, write};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn example(name: &str) -> PathBuf {
+    [env!("CARGO_MANIFEST_DIR"), "docs/examples/scoreir", name].iter().collect()
+}
+
+/// A fresh scratch directory for one test.
+fn scratch(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli").join(test);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn calliope(args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calliope"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    calliope(args, "")
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8(o.stderr.clone()).unwrap()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+const VALID: [&str; 7] = [
+    "01_scale.sir",
+    "02_development.sir",
+    "03_chords.sir",
+    "04_piano_split.sir",
+    "05_ensemble.sir",
+    "06_counterpoint.sir",
+    "07_drums.sir",
+];
+
+// ---- check ----------------------------------------------------------------
+
+#[test]
+fn check_valid_examples() {
+    let paths: Vec<PathBuf> = VALID.iter().map(|n| example(n)).collect();
+    let args: Vec<&str> = std::iter::once("check").chain(paths.iter().map(|p| s(p))).collect();
+    let o = run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(o.stdout.is_empty() && o.stderr.is_empty());
+}
+
+#[test]
+fn check_reports_every_error_comment_line() {
+    let path = example("90_invalid.sir");
+    let o = run(&["check", s(&path)]);
+    assert_eq!(code(&o), 1);
+    let err = stderr(&o);
+    let src = std::fs::read_to_string(&path).unwrap();
+    for (i, line) in src.lines().enumerate() {
+        if line.starts_with('@')
+            && let Some((_, rest)) = line.split_once("ERROR [")
+        {
+            let rule = &rest[..rest.find(']').unwrap()];
+            let want = format!("{}:{}: error[{rule}]: ", s(&path), i + 1);
+            // The whole-file `no tempo` is reported without a line number.
+            let whole = format!("{}: error[{rule}]: ", s(&path));
+            assert!(err.contains(&want) || err.contains(&whole), "missing {want:?} in\n{err}");
+        }
+    }
+    assert!(err.contains(": error[5]: overlap in voice 1: D4 sounds until @5/4\n"));
+}
+
+#[test]
+fn check_parse_error_and_missing_file() {
+    let o = run(&["check", s(&example("91_parse_error.sir"))]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).ends_with(
+        "91_parse_error.sir:8:16: error: meter denominator must be a power of two (1, 2, 4, 8, 16, 32, 64), got 5\n"
+    ));
+
+    // I/O errors are exit 2, and later files are still checked.
+    let o = run(&["check", "no/such.sir", s(&example("90_invalid.sir"))]);
+    assert_eq!(code(&o), 2);
+    let err = stderr(&o);
+    assert!(err.starts_with("calliope: no/such.sir: "), "{err}");
+    assert!(err.contains("error[5]"));
+}
+
+#[test]
+fn check_stdin() {
+    let o = calliope(&["check", "-"], "@0 meter 4/4\n@0 key C major\n");
+    assert_eq!(code(&o), 1);
+    assert_eq!(stderr(&o), "<stdin>: error[4]: no `tempo` at @0\n");
+}
+
+// ---- fmt ------------------------------------------------------------------
+
+const MESSY: &str = "; a comment\n@0 key C major\n@0   tempo 1/4 = 120\n@0 meter 2/4\n@0 2/8 1 C4 vel=80\n";
+const CANONICAL: &str = "@0     tempo 1/4 = 120\n@0     meter 2/4\n@0     key C major\n@0     1/4   1  C4\n";
+
+#[test]
+fn fmt_rewrites_in_place() {
+    let dir = scratch("fmt_rewrites_in_place");
+    let file = dir.join("a.sir");
+    std::fs::write(&file, MESSY).unwrap();
+
+    let o = run(&["fmt", "--check", s(&file)]);
+    assert_eq!(code(&o), 1);
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), format!("{}\n", s(&file)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), MESSY, "--check writes nothing");
+
+    let o = run(&["fmt", s(&file)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), CANONICAL);
+    assert!(!dir.join("a.sir.tmp").exists());
+
+    let o = run(&["fmt", "--check", s(&file)]);
+    assert_eq!(code(&o), 0);
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn fmt_stdin_to_stdout() {
+    let o = calliope(&["fmt", "-"], MESSY);
+    assert_eq!(code(&o), 0);
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), CANONICAL);
+}
+
+#[test]
+fn fmt_leaves_unparsable_file_alone() {
+    let dir = scratch("fmt_leaves_unparsable_file_alone");
+    let file = dir.join("bad.sir");
+    std::fs::write(&file, "@0 1/4 1 H4\n").unwrap();
+    let o = run(&["fmt", s(&file)]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).contains("bad.sir:1:10: error: "));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "@0 1/4 1 H4\n");
+}
+
+#[test]
+fn fmt_keeps_examples_except_comments() {
+    // Examples are canonical apart from comments and blank lines.
+    for name in VALID {
+        let o = calliope(&["fmt", "-"], &std::fs::read_to_string(example(name)).unwrap());
+        assert_eq!(code(&o), 0, "{name}");
+        let text = String::from_utf8(o.stdout).unwrap();
+        let score = parse(&std::fs::read_to_string(example(name)).unwrap()).unwrap();
+        assert_eq!(parse(&text).unwrap(), score, "{name}");
+    }
+}
+
+// ---- build ----------------------------------------------------------------
+
+#[test]
+fn build_midi_matches_library() {
+    let dir = scratch("build_midi_matches_library");
+    for name in VALID {
+        let out = dir.join(name.replace(".sir", ".mid"));
+        let o = run(&["build", s(&example(name)), "-o", s(&out)]);
+        assert_eq!(code(&o), 0, "{name}: {}", stderr(&o));
+        let score = parse(&std::fs::read_to_string(example(name)).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), write(&score, &MidiOptions::default()).unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn build_options_and_stdio() {
+    let dir = scratch("build_options_and_stdio");
+    let src = std::fs::read_to_string(example("01_scale.sir")).unwrap();
+    let score = parse(&src).unwrap();
+
+    // --tpq, `.midi` extension
+    let out = dir.join("x.midi");
+    let o = run(&["build", s(&example("01_scale.sir")), "-o", s(&out), "--tpq", "96"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(std::fs::read(&out).unwrap(), write(&score, &MidiOptions { ticks_per_quarter: 96 }).unwrap());
+
+    // stdin → stdout needs --format
+    let o = calliope(&["build", "-", "-o", "-", "--format", "mid"], &src);
+    assert_eq!(code(&o), 0);
+    assert_eq!(o.stdout, write(&score, &MidiOptions::default()).unwrap());
+    let o = calliope(&["build", "-", "-o", "-"], &src);
+    assert_eq!(code(&o), 2);
+    assert_eq!(stderr(&o), "calliope: writing to stdout needs --format\n");
+
+    // .sir output is the canonical print
+    let o = calliope(&["build", "-", "-o", "-", "--format", "sir"], &src);
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), calliope::scoreir::print(&score));
+}
+
+#[test]
+fn build_errors() {
+    let dir = scratch("build_errors");
+
+    // Invalid score: violations printed, nothing written.
+    let out = dir.join("bad.mid");
+    let o = run(&["build", s(&example("90_invalid.sir")), "-o", s(&out)]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).contains("error[5]"));
+    assert!(!out.exists());
+
+    // Target error.
+    let o = calliope(
+        &["build", "-", "-o", s(&out)],
+        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n@0 instr 1 Kazoo\n",
+    );
+    assert_eq!(code(&o), 1);
+    assert_eq!(stderr(&o), "<stdin>: error: unknown instrument `Kazoo`\n");
+    assert!(!out.exists());
+
+    // Unknown or unimplemented formats; bad --tpq (clap).
+    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.foo"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("cannot tell the format of `x.foo`"));
+    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.ly"]);
+    assert_eq!((code(&o), stderr(&o).as_str()), (2, "calliope: LilyPond output is not implemented yet (phase 2)\n"));
+    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.wav"]);
+    assert_eq!(code(&o), 2);
+    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.mid", "--tpq", "0"]);
+    assert_eq!(code(&o), 2);
+}
+
+#[test]
+fn play_is_a_stub_and_usage_errors_are_2() {
+    let o = run(&["play", s(&example("01_scale.sir"))]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("phase 3"));
+    assert_eq!(code(&run(&[])), 2);
+    assert_eq!(code(&run(&["check"])), 2);
+    assert_eq!(code(&run(&["--version"])), 0);
+}

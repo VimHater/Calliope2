@@ -1,0 +1,316 @@
+//! Command-line interface (`docs/targets.md` §8). The binary
+//! (`src/bin/calliope.rs`) only parses arguments and calls [`run`].
+//!
+//! ```text
+//! calliope check FILE...                 check each file against the §4 rules
+//! calliope fmt [--check] FILE...         rewrite each file in canonical form
+//! calliope build FILE -o OUT [options]   convert; target picked by OUT's extension
+//! calliope play FILE [options]           live playback (phase 3)
+//! ```
+//!
+//! `FILE` and `OUT` may be `-` for stdin / stdout. Exit codes: [`SUCCESS`],
+//! [`BAD_INPUT`] (parse error, rule violation, target error), [`USAGE`]
+//! (bad arguments, I/O, unsupported format).
+
+use crate::scoreir::{ParseError, Score, Violation, parse_with_lines, print, validate};
+use crate::targets::TargetError;
+use crate::targets::midi::{self, MidiOptions};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+pub const SUCCESS: u8 = 0;
+pub const BAD_INPUT: u8 = 1;
+/// Also clap's exit code for bad arguments.
+pub const USAGE: u8 = 2;
+
+#[derive(Parser, Debug)]
+#[command(name = "calliope", version, about = "Score IR (.sir) tools: check, format, convert")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Check each file against the Score IR rules; print every violation.
+    Check {
+        /// `.sir` files (`-` for stdin).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Rewrite each file in canonical form (sorted, aligned, no comments).
+    Fmt {
+        /// Write nothing; list files that are not canonical and exit 1 if any.
+        #[arg(long)]
+        check: bool,
+        /// `.sir` files (`-`: read stdin, write stdout).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Convert a score; the target is picked by the output's extension.
+    Build {
+        /// `.sir` file (`-` for stdin).
+        input: PathBuf,
+        /// Output file (`-` for stdout, then `--format` is required).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Output format, overriding the extension.
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+        #[command(flatten)]
+        midi: MidiArgs,
+        #[command(flatten)]
+        audio: AudioArgs,
+    },
+    /// Play a score live (not implemented yet: phase 3).
+    Play {
+        /// `.sir` file (`-` for stdin).
+        input: PathBuf,
+        /// Start at this score time, e.g. `@3/2` or `2`.
+        #[arg(long, value_name = "TIME")]
+        from: Option<String>,
+        #[command(flatten)]
+        audio: AudioArgs,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct MidiArgs {
+    /// MIDI ticks per quarter note.
+    #[arg(long, value_name = "N", default_value_t = 480,
+          value_parser = clap::value_parser!(u16).range(1..=32767))]
+    pub tpq: u16,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct AudioArgs {
+    /// Sonatina Symphonic Orchestra root, for named instruments and `sfz` paths.
+    #[arg(long, value_name = "DIR", env = "CALLIOPE_SSO")]
+    pub sso: Option<PathBuf>,
+    /// General MIDI soundfont for `gm`, `drums` and instruments without SSO.
+    #[arg(long, value_name = "FILE")]
+    pub sf2: Option<PathBuf>,
+    /// Sample rate in Hz.
+    #[arg(long, value_name = "HZ", default_value_t = 48000)]
+    pub rate: u32,
+}
+
+/// Output formats of `build`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+pub enum Format {
+    Sir,
+    Mid,
+    Ly,
+    Pdf,
+    Svg,
+    Png,
+    Wav,
+}
+
+impl Format {
+    /// From an output path's extension (`.midi` counts as `mid`).
+    pub fn from_path(path: &Path) -> Option<Format> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "sir" => Format::Sir,
+            "mid" | "midi" => Format::Mid,
+            "ly" => Format::Ly,
+            "pdf" => Format::Pdf,
+            "svg" => Format::Svg,
+            "png" => Format::Png,
+            "wav" => Format::Wav,
+            _ => return None,
+        })
+    }
+}
+
+/// Run a parsed command line; returns the process exit code.
+pub fn run(cli: Cli) -> u8 {
+    let result = match cli.command {
+        Command::Check { files } => check(&files),
+        Command::Fmt { check, files } => fmt(&files, check),
+        Command::Build { input, output, format, midi, audio: _ } => build(&input, &output, format, &midi),
+        Command::Play { .. } => Err(Failure::Usage("live playback is not implemented yet (phase 3)".into())),
+    };
+    match result {
+        Ok(code) => code,
+        Err(Failure::Input) => BAD_INPUT,
+        Err(Failure::Usage(msg)) => {
+            eprintln!("calliope: {msg}");
+            USAGE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// Why a command stopped. Diagnostics for `Input` are already printed.
+enum Failure {
+    Input,
+    Usage(String),
+}
+
+fn io_failure(path: &Path, e: io::Error) -> Failure {
+    Failure::Usage(format!("{}: {e}", display_name(path)))
+}
+
+fn is_stdio(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
+
+/// How diagnostics name a file: the path, or `<stdin>` for `-`.
+fn display_name(path: &Path) -> String {
+    if is_stdio(path) { "<stdin>".into() } else { path.display().to_string() }
+}
+
+fn read_input(path: &Path) -> Result<String, Failure> {
+    let mut text = String::new();
+    if is_stdio(path) {
+        io::stdin().read_to_string(&mut text).map_err(|e| io_failure(path, e))?;
+    } else {
+        text = std::fs::read_to_string(path).map_err(|e| io_failure(path, e))?;
+    }
+    Ok(text)
+}
+
+/// Write `bytes` to `path` via `path.tmp` + rename, so a failure never
+/// leaves a partial file; `-` writes to stdout.
+fn write_output(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let fail = |e| Failure::Usage(format!("{}: {e}", path.display()));
+    if is_stdio(path) {
+        let mut out = io::stdout().lock();
+        return out.write_all(bytes).and_then(|()| out.flush()).map_err(fail);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(e)
+    })
+}
+
+/// `file:line:col: error: …`
+struct ParseDiag<'a>(&'a str, &'a ParseError);
+
+impl fmt::Display for ParseDiag<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.0, self.1)
+    }
+}
+
+/// `file:line: error[n]: …`, or `file: error[n]: …` for a whole-file problem.
+fn print_violations(name: &str, violations: &[Violation], line_of: &[u32]) {
+    for v in violations {
+        let at = v.index.map_or(String::new(), |i| format!(":{}", line_of[i]));
+        eprintln!("{name}{at}: error[{}]: {}", v.rule.number(), v.message);
+    }
+}
+
+/// Parse and validate, printing diagnostics on failure.
+fn load(path: &Path) -> Result<Score, Failure> {
+    let name = display_name(path);
+    let text = read_input(path)?;
+    let (score, line_of) = parse_with_lines(&text).map_err(|e| {
+        eprintln!("{}", ParseDiag(&name, &e));
+        Failure::Input
+    })?;
+    let violations = validate(&score);
+    if !violations.is_empty() {
+        print_violations(&name, &violations, &line_of);
+        return Err(Failure::Input);
+    }
+    Ok(score)
+}
+
+// ---------------------------------------------------------------------------
+
+fn check(files: &[PathBuf]) -> Result<u8, Failure> {
+    let mut code = SUCCESS;
+    for path in files {
+        match load(path) {
+            Ok(_) => {}
+            Err(Failure::Input) => code = code.max(BAD_INPUT),
+            Err(Failure::Usage(msg)) => {
+                eprintln!("calliope: {msg}");
+                code = USAGE;
+            }
+        }
+    }
+    Ok(code)
+}
+
+fn fmt(files: &[PathBuf], check_only: bool) -> Result<u8, Failure> {
+    let mut code = SUCCESS;
+    for path in files {
+        let name = display_name(path);
+        let result = (|| {
+            let text = read_input(path)?;
+            let mut score = crate::scoreir::parse(&text).map_err(|e| {
+                eprintln!("{}", ParseDiag(&name, &e));
+                Failure::Input
+            })?;
+            score.sort_canonical();
+            let canonical = print(&score);
+            if check_only {
+                if canonical != text {
+                    println!("{name}");
+                    return Err(Failure::Input);
+                }
+            } else if is_stdio(path) || canonical != text {
+                write_output(path, canonical.as_bytes())?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {}
+            Err(Failure::Input) => code = code.max(BAD_INPUT),
+            Err(Failure::Usage(msg)) => {
+                eprintln!("calliope: {msg}");
+                code = USAGE;
+            }
+        }
+    }
+    Ok(code)
+}
+
+fn build(input: &Path, output: &Path, format: Option<Format>, midi_args: &MidiArgs) -> Result<u8, Failure> {
+    let format = match format.or_else(|| Format::from_path(output)) {
+        Some(f) => f,
+        None if is_stdio(output) => {
+            return Err(Failure::Usage("writing to stdout needs --format".into()));
+        }
+        None => {
+            return Err(Failure::Usage(format!(
+                "cannot tell the format of `{}` from its extension; use --format",
+                output.display()
+            )));
+        }
+    };
+    let not_yet = |what: &str, phase: u8| {
+        Err(Failure::Usage(format!("{what} output is not implemented yet (phase {phase})")))
+    };
+    match format {
+        Format::Sir | Format::Mid => {}
+        Format::Ly | Format::Pdf | Format::Svg | Format::Png => return not_yet("LilyPond", 2),
+        Format::Wav => return not_yet("audio", 3),
+    }
+
+    let score = load(input)?;
+    let bytes = match format {
+        Format::Sir => print(&score).into_bytes(),
+        Format::Mid => midi::write(&score, &MidiOptions { ticks_per_quarter: midi_args.tpq })
+            .map_err(|e| target_failure(input, e))?,
+        _ => unreachable!("rejected above"),
+    };
+    write_output(output, &bytes)?;
+    Ok(SUCCESS)
+}
+
+fn target_failure(input: &Path, e: TargetError) -> Failure {
+    eprintln!("{}: error: {e}", display_name(input));
+    Failure::Input
+}

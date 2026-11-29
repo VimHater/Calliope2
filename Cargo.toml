@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+clap = { version = "4", features = ["derive", "env"] }
 num-rational = { version = "0.4", default-features = false, features = ["std"] }
 
 # Time is unsigned: a subtraction that would go negative must panic, not wrap.

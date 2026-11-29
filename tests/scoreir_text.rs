@@ -254,3 +254,14 @@ fn key_fifths() {
     assert_eq!(key(Letter::C, 1, Mode::Major), Some(7));
     assert_eq!(key(Letter::G, 1, Mode::Major), None);
 }
+
+#[test]
+fn voices_groups_and_orders_notes() {
+    let score = parse("@1/4 1/4 2 D4\n@0 1/4 1 C4\n@0 1/4 2 E4\n@0 1/4 2 C4\n").unwrap();
+    let v = score.voices();
+    let got: Vec<(u32, Vec<String>)> = v
+        .iter()
+        .map(|(k, ns)| (*k, ns.iter().map(|n| n.pitch.to_string()).collect()))
+        .collect();
+    assert_eq!(got, [(1, vec!["C4".into()]), (2, vec!["E4".into(), "C4".into(), "D4".into()])]);
+}

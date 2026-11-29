@@ -2,8 +2,7 @@
 //!
 //! [`validate`] reports *every* violation, not just the first, so one run over
 //! a broken file (e.g. `docs/examples/scoreir/90_invalid.sir`) lists all of
-//! them. Back ends and [`views`](super::views) assume a score with no
-//! violations.
+//! them. Back ends assume a score with no violations.
 //!
 //! Each rule is checked independently and does not assume the others hold:
 //! the per-voice rules (5, 7) look at a voice's lines in onset order even when
@@ -211,6 +210,7 @@ fn check_slots(score: &Score, out: &mut Out) {
 // ---- rule 5 ---------------------------------------------------------------
 
 fn check_chords(score: &Score, out: &mut Out) {
+    // Indices are needed for reporting, so not `Score::voices`.
     let mut voices: BTreeMap<Voice, Vec<(usize, &Note)>> = BTreeMap::new();
     for i in by_onset(score) {
         if let Line::Note(n) = &score.lines[i] {
