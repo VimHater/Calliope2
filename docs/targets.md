@@ -202,6 +202,12 @@ pub fn render(ly: &Path, format: LyFormat) -> Result<PathBuf, TargetError>;  // 
 
 ### 5.1 Structure
 
+- `notation` (done) gives the layout: `staves()` (voices with the same `staff`
+  name share one; a voice without a `staff` line gets its own; a voice is printed
+  if it has a note or a `staff` line; ordered by lowest voice), `events(v)`
+  (chords by onset, gaps as rests, from `@0` to the voice's last note), `bars()`
+  (from `@0` until the music ends; a mid-bar meter change cuts the bar short; the
+  last bar keeps its full length).
 - One `\new Staff` per entry of `notation::staves()`; voices on a staff become
   `\new Voice` with `\voiceOne`, `\voiceTwo`, … (stems up/down).
 - `drums` voices: `\new DrumStaff \drummode { … }` with names from a GM key table
@@ -428,9 +434,10 @@ Same design as the prototype's `play_start` / `playback_seek`, which worked.
 - SSO library (2.6 GB): not in the repo. Found via `--sso-dir`, then an
   environment variable, then a default path. Missing SSO → those instruments fall
   back to tsf with their GM program, with a warning.
-- Fallback GM `.sf2` (308 KB, `VintageDreamsWaves-v2.sf2` from the FluidSynth
-  repo): embed with `include_bytes!` and load with `tsf_load_memory`, so audio
-  always works with zero setup — **after checking its license allows it**.
+- Built-in GM soundfont: **GeneralUser GS** (32.3 MB), embedded with
+  `include_bytes!` and loaded with `tsf_load_memory`, so audio always works with
+  zero setup. Plays `gm n` (bank 0), `drums` (bank 128, Standard kit) and named
+  instruments when SSO is missing. `--sf2 FILE` replaces it at runtime. See §10.3.
 
 **Tests.** Render each example to PCM with the tsf fallback only (deterministic):
 check length (= `seconds(end)` + tail), that onsets produce energy at the expected
@@ -529,5 +536,27 @@ pub enum TargetError {
    shared pedal)? The IR does not say which staves form one instrument. Options:
    infer (consecutive staves whose voices are all the same `Named` keyboard
    instrument), or add an IR line. Proposal: infer for now.
-2. **Windows.** Linux only until phase 3 works, then MSVC?
-3. **Fallback SF2 license** before embedding it.
+2. **Windows.** Decided: no Unix-only APIs or libraries anywhere (no
+   `std::os::unix`, no POSIX-only C calls in the shim; paths via `std::path`).
+   Builds and CI target Linux for now; Windows (MSVC) builds come after phase 3.
+3. **Built-in soundfont.** Decided: embed **GeneralUser GS** by S. Christian
+   Collins (full GM bank 0 + variation banks, 13 drum kits; 32.3 MB).
+   - **Pinned file:** `GeneralUser-GS.sf2` from
+     `github.com/mrbumpy409/GeneralUser-GS` at commit `9704918364` (v2.0.3; the
+     file's own name field says "2.0.3 BETA"), sha256
+     `9575028c…52688cfe`. The repo has no tagged releases, so the commit and hash
+     are the pin; `build.rs` checks the hash.
+   - **Where:** `third_party/soundfonts/GeneralUser-GS.sf2` and
+     `GeneralUser-GS.LICENSE.txt` (upstream `documentation/LICENSE.txt`),
+     committed directly to git (no LFS).
+   - **License (v2.0):** "You may use GeneralUser GS without restriction for your
+     own music creation, private or commercial", and "feel free to use it in your
+     software projects, and to modify the SoundFont bank". No attribution
+     required; we still credit it in `calliope --licenses`. Modifying or
+     converting (e.g. to SF3) is allowed.
+   - **Caveat:** the author cannot be fully sure of every sample's origin (personal
+     project since 2000, no complaints since). Accepted.
+   - **Cost:** the binary grows by ~32 MB; the data is only paged in when audio
+     is used.
+   - **Rejected:** Vintage Dreams Waves v2.0 (307 KB, but 1996 synth-wave sound,
+     and its license forbids altering or converting it).
