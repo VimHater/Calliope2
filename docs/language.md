@@ -142,7 +142,7 @@ structure Interval where
   steps : Int
   semis : Int
 
-def quality : Interval → Quality
+def quality : Interval -> Quality
   | ⟨0, 0⟩ => .perfect
   | ⟨2, 4⟩ => .major
   | _      => .minor
@@ -161,12 +161,17 @@ where
 
 **Constructs taken from Lean:** `def`, `structure`, `inductive`, `class`,
 `instance`, `namespace` / `open`, `import`; binders `(x : T)`; `fun x => e`;
-`match e with | p => e`; equation-style `def f : A → B | p => e`; `let x := e`;
+`match e with | p => e`; equation-style `def f : A -> B | p => e`; `let x := e`;
 `where`; `if … then … else`; anonymous constructors `⟨a, b⟩`; `.ctor` and
 `x.f` dot notation (resolved by the type checker); structure literals
-`{ x := 1, y := 2 }`; `|>` and `<|`; `--` and `/- … -/` comments. Each Unicode
-token has an ASCII spelling (`→` / `->`, `↦` / `=>`, `⟨⟩` / `(| |)`… exact list
-with the grammar).
+`{ x := 1, y := 2 }`; `|>` and `<|`; `--` and `/- … -/` comments.
+
+**ASCII only, except `⟨ ⟩`.** Every token is ASCII, with one explicit
+exception: Lean's anonymous-constructor brackets `⟨a, b⟩` are accepted (as is
+the ASCII form `.mk a b`). Other non-ASCII text is allowed only inside strings
+and comments. Lean's other Unicode tokens are written in their ASCII forms
+(`->`, `=>`, `!=`), which are valid Lean too, so a Lean prototype written that
+way ports unchanged. Table in `grammar.md` §1.1.
 
 **Notation blocks are `{| … |}`.** Plain `{ }` stays Lean's (structure literals,
 and implicit binders if they are ever needed; with Hindley–Milner, type
@@ -372,7 +377,7 @@ structure literals:
 ```lean
 structure Part where
   name       : Option String := none     -- default: the instrument's name
-  instrument : Instrument   := .piano    -- the instrument at the start
+  instrument : Instrument   := "Piano"  -- the instrument at the start
   staves     : List (Music Pitch)        -- required, at least one
 
 structure Score where
@@ -385,8 +390,8 @@ structure Score where
 def main : Score := {
   title := "Minuet in G",
   parts := [
-    { instrument := .violin, staves := [melody] },
-    { instrument := .piano,  staves := [rightHand, leftHand] } ] }
+    { instrument := "Violin", staves := [melody] },
+    { instrument := "Piano",  staves := [rightHand, leftHand] } ] }
 
 def tiny : Score := { parts := [{ staves := [melody] }] }
 ```
@@ -436,7 +441,7 @@ mark applies at the current time of the block (before the next note).
 ```lean
 def main : Score := {
   tempo := 112, meter := 3/4, key := .g .major,
-  parts := [{ instrument := .violin, staves := [melody] }, …] }
+  parts := [{ instrument := "Violin", staves := [melody] }, …] }
 
 def melody := {| \p d5:4 g4:8 a b c5 | \< d:4 g4 g | \f e5:4 c:8 d e f# |
                  \tempo 100 g5:4 g4 g |}
@@ -448,7 +453,7 @@ def lh     := {| \ped g2:2. | \ped b | \unped c3:2. |}
 | `\ppp` … `\fff`, `\dyn 70` | `dyn` level | the block's voice |
 | `\<`, `\>` | `dyn` steps ramping to the next dynamic mark | the block's voice |
 | `\ped`, `\unped` | `pedal down` / `up`; `\ped` while down re-pedals | the whole part |
-| `\instr violin`, `\instr gm 40` | `instr` | the whole part |
+| `\instr "Violin"`, `\instr gm 40` | `instr` | the whole part |
 | `\tempo 80`, `\tempo 4. = 60` | `tempo` | the whole piece |
 | `\meter 3/4` | `meter` | the whole piece |
 | `\key d major` | `key` | the whole piece |
@@ -459,6 +464,8 @@ def lh     := {| \ped g2:2. | \ped b | \unped c3:2. |}
   error (Score IR allows one control per slot).
 - Names follow the `Score` fields (`\meter`, `\instr`), not LilyPond's
   (`\time`, `\set Staff.instrumentName`).
+- Instrument names are strings (`"Violin"`, also in `Part.instrument`),
+  checked against the instrument table when the score is lowered.
 - The exact dynamic levels (`\mf` = ?) and the ramp step for hairpins are set
   with the lowering design, consistent with the LilyPond back end's bands
   (`targets.md` §5.4) so that marks round-trip.
@@ -569,8 +576,8 @@ def main : Score := {
   title := "Minuet in G",
   tempo := 112, meter := 3/4, key := .g .major,
   parts := [
-    { instrument := .violin, staves := [violin] },
-    { instrument := .piano,  staves := [chords, bass] } ] }
+    { instrument := "Violin", staves := [violin] },
+    { instrument := "Piano",  staves := [chords, bass] } ] }
 
 end Minuet
 ```
@@ -584,8 +591,8 @@ design:
    (decision 7).
 2. A dynamic mark before a spliced multi-voice `Music` (decision 8).
 3. Exact dynamic levels and the hairpin ramp step (decision 8).
-4. The ASCII spellings of Unicode tokens, and the full operator table with
-   precedences (decisions 3 and 6).
+4. ~~ASCII spellings and the operator table~~: settled in `grammar.md`
+   (ASCII only; Lean's precedence levels).
 5. Scale degrees (`Line Degree`, decision 10): spelling, so that it does not
    collide with the fixed-do alias (`sol` is G there).
 6. The standard library's first contents (intervals, scales, `transpose`,

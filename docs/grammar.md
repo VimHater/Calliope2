@@ -27,30 +27,35 @@ rules (§3) read them.
 
 | Class | Spelling | Notes |
 |---|---|---|
-| `IDENT` | a letter or `_`, then letters, digits, `_`, `'`, `!`, `?` | Unicode letters allowed (`α`, `é`). A name is never "pitch-shaped" (decision 1). |
+| `IDENT` | an ASCII letter or `_`, then letters, digits, `_`, `'`, `!`, `?` | A name is never "pitch-shaped" (decision 1). |
 | keyword | `def structure inductive class instance where namespace end open import fun match with let if then else deriving` | reserved; `do`, `by`, `theorem` and friends are not part of the language |
 | `NAT` | `0`, `42`, `1_000` | decimal digits, `_` separators |
 | `DECIMAL` | `1.5`, `0.25` | becomes an exact rational, never a float |
 | `STRING` | `"…"` | escapes `\\ \" \n \t \u{…}`; no interpolation |
 | `DOTNAME` | `.ident` with no space after the dot, where a term may start | Lean's leading-dot constructor: `.major`, `.g` |
-| symbols | `( ) [ ] { } , : := => -> | . .. ⟨ ⟩ _ @` and the operators of §4 | longest match first: `:=:` before `:=` before `:` |
+| symbols | `( ) [ ] { } , : := => -> | . .. _ @ ⟨ ⟩` and the operators of §4 | longest match first: `:=:` before `:=` before `:` |
 | `{\|` | opens a notation block | |
 | comments | `-- …` to end of line, `/- … -/` nesting | `/--` doc comments are kept for the formatter |
 
-**Unicode and ASCII.** Each Unicode token has an ASCII spelling; both lex to the
-same token, and `fmt` prints the ASCII one unless the file already uses Unicode
-(decided per file):
+**ASCII only, with one exception.** Every token is ASCII except Lean's
+anonymous-constructor brackets `⟨ ⟩` (U+27E8, U+27E9), which are accepted
+explicitly. Other non-ASCII text (UTF-8) is allowed only inside string literals
+and comments, so titles and names can be written naturally
+(`title := "Für Elise"`); anywhere else it is a lexical error. Lean's
+Unicode tokens are written in their ASCII forms, all of which are valid Lean as
+well, so a Lean prototype written in ASCII ports unchanged:
 
-| Unicode | ASCII | Meaning |
+| Lean Unicode | Here | Notes |
 |---|---|---|
 | `→` | `->` | function type |
-| `↦` | `=>` | `fun x ↦ e` |
-| `λ` | `fun` | lambda |
-| `≠` `≤` `≥` | `!=` `<=` `>=` | comparison |
+| `↦` | `=>` | `fun x => e` |
+| `λ` | `fun` | |
+| `≠` `≤` `≥` | `!=` `<=` `>=` | |
 | `¬` | `!` | boolean not |
-| `∘` | none | composition; write `fun x => f (g x)` in ASCII |
-| `×` | `Prod` (type) | pair type `A × B` |
-| `⟨ ⟩` | none | anonymous constructor; write `Interval.mk 0 0` in ASCII |
+| `×` | `Prod A B` | pair type |
+| `⟨a, b⟩` | `⟨a, b⟩` (accepted as is) or `.mk a b` | anonymous constructor, by expected type, in terms and patterns |
+| `∘` | `fun x => f (g x)` | no composition operator |
+| `α`, `β` | `a`, `b` | type variables are ASCII names |
 
 ### 1.2 Notation mode
 
@@ -58,7 +63,7 @@ Whitespace separates tokens and is otherwise ignored, including newlines.
 
 | Class | Spelling | Notes |
 |---|---|---|
-| `WORD` | `[a-z]+ '#'* ( '-'? [0-9]+ )?` | a note, a rest (`r`), or a mark argument (`major`, `violin`); the parser decides (§2.3) |
+| `WORD` | `[a-z]+ '#'* ( '-'? [0-9]+ )?` | a note, a rest (`r`), or a mark keyword (`major`, `gm`); the parser decides (§2.2) |
 | `NUM` | `[0-9]+` | tuplet ratios, mark arguments |
 | `:` | | starts a duration |
 | `DUR` | after `:` only: `[0-9]+ ( '/' [0-9]+ )? '.'*` | `:8`, `:4.`, `:12`, `:3/8` |
@@ -70,7 +75,7 @@ Whitespace separates tokens and is otherwise ignored, including newlines.
 | `$(` | | splice of an expression; code mode until the matching `)` |
 | `\NAME` | `\` then letters, or `\<`, `\>` | a mark (§2.4) |
 | `.` `=` | | in `\tempo 4. = 60` |
-| `STRING` | `"…"` | in `\instr sfz "x.sfz"` |
+| `STRING` | `"…"` | instrument names: `\instr "Violin"`, `\instr sfz "x.sfz"` |
 | `\|}` | | closes the block (longest match: a barline right before it is written `\| \|}`) |
 | comments | `-- …` to end of line | as in code mode |
 
@@ -156,7 +161,7 @@ mark     = '\' dynamic
          | '\dyn' NUM                                  (* 0..127 *)
          | '\<' | '\>'
          | '\ped' | '\unped'
-         | '\instr' ( WORD | 'gm' NUM | 'drums' | 'sfz' STRING )
+         | '\instr' ( STRING | 'gm' NUM | 'drums' | 'sfz' STRING )
          | '\tempo' NUM                                (* quarter = NUM *)
          | '\tempo' NUM '.'* '=' NUM                   (* \tempo 4. = 60 *)
          | '\meter' NUM '/' NUM
@@ -200,24 +205,24 @@ tparam     = IDENT | '(' IDENT+ ':' 'Type' ')' ;
 qualname   = IDENT ( '.' IDENT )* ;
 ```
 
-- `def f : A → B` followed by `| …` arms is Lean's equation form.
-- Type parameters in signatures are implicit: an unbound lowercase or Greek
-  name in a type (`α`, `a`) is a type variable (Lean's auto-bound implicits).
-  There are no `{α}` binders, no universes, no `Prop`.
+- `def f : A -> B` followed by `| …` arms is Lean's equation form.
+- Type parameters in signatures are implicit: an unbound lowercase name in a
+  type (`a`, `t`) is a type variable (Lean's auto-bound implicits). There are
+  no `{a}` binders, no universes, no `Prop`.
 - Top-level order does not matter; definitions may be mutually recursive.
 
 ### 3.2 Types
 
 ```ebnf
-type       = btype ( ( '→' | '->' ) type )? ;           (* right-assoc *)
+type       = btype ( '->' type )? ;                      (* right-assoc *)
 btype      = atype+ ;                                     (* application: Line Pitch *)
-atype      = qualname | '(' type ')' | '(' type '×' type ')' ;
+atype      = qualname | '(' type ')' ;
 ```
 
 ### 3.3 Terms
 
 ```ebnf
-term       = 'fun' binder+ ( '=>' | '↦' ) term
+term       = 'fun' binder+ '=>' term
            | 'fun' ( '|' sep(pattern, ',') '=>' term )+
            | 'let' IDENT binder* ( ':' type )? ':=' term ( ';' | newline ) term
            | 'if' term 'then' term 'else' term
@@ -236,7 +241,7 @@ atom       = qualname | DOTNAME | NAT | DECIMAL | STRING | '_'
            | block ;
 
 pattern    = IDENT | DOTNAME | '_' | NAT | STRING
-           | qualname pattern+                             (* constructor with arguments *)
+           | ( qualname | DOTNAME ) pattern+               (* constructor with arguments: .mk 0 0 *)
            | '⟨' sep(pattern, ',') '⟩' | '(' sep(pattern, ',') ')'
            | '[' sep(pattern, ',')? ']' | pattern '::' pattern ;
 ```
@@ -256,13 +261,26 @@ the token is the first on its line.
 1. **Commands.** A command starts with its keyword in column 1. It ends before
    the next token in column 1. A token in column 1 that is not a command keyword
    (or `|` of an equation, or `where`, or `end`) is an error: "expected a
-   declaration".
+   declaration". This is how the parser knows where one `def` stops and the next
+   begins without `;` or `end`. Consequence: inside a definition, *every*
+   continuation line must be indented, including lines of a notation block:
+
+   ```lean
+   def violin := {|
+     d5:4 g4:8 a b c5 |        -- indented: still part of `violin`
+     d:4 g4 g |}
+   def bass := {| g2:2. |}     -- column 1: a new definition
+   ```
+
+   Writing `d:4 g4 g |}` at column 1 would be reported as "expected a
+   declaration" (and the unclosed `{|` as well). Notation blocks otherwise
+   ignore columns, so this is the only layout rule they are affected by.
 2. **Arguments.** In `app`, a postfix on a later line is an argument only if
    its column is greater than the column where the application started;
    otherwise the application ends there.
 3. **Arms.** `|` arms belong to the innermost open `match`, `fun` or equation
    form; parenthesise an inner `match` to close it early.
-4. **`let` body.** After `let x := e`, a line start at a column ≤ the `let`
+4. **`let` body.** After `let x := e`, a line start at a column <= the `let`
    ends `e`; the body begins there. `;` ends `e` explicitly.
 5. **`where`.** `where` ends the definition's body; its local definitions are
    each at a line start, at one shared column.
@@ -279,19 +297,18 @@ operator, so ported code parses the same way.
 | Level | Operators | Assoc | Meaning |
 |---|---|---|---|
 | max | application, `.f` | left | |
-| 90 | `∘` | right | composition |
 | 75 | `^` | right | power |
 | 70 | `*` `/` `%` | left | arithmetic (`/` on rationals is exact) |
 | 67 | `::` | right | list cons |
 | 65 | `+` `-` `++` | left | arithmetic, list and string append |
 | 60 | `:+:` | right | sequence (decision 6) |
 | 55 | `:=:` | right | parallel (decision 6) |
-| 50 | `==` `!=` `<` `>` `<=` `>=` (and Unicode) | none | comparison |
+| 50 | `==` `!=` `<` `>` `<=` `>=` | none | comparison |
 | 35 | `&&` | right | and |
 | 30 | `\|\|` | right | or |
 | 10 | `\|>` `\|>.` | left | pipe |
 | 10 | `<\|` | right | reverse pipe |
-| — | prefix `-`, `!`/`¬` | | negation, not (level 75 / max as in Lean) |
+| — | prefix `-`, `!` | | negation, not (level 75 / max as in Lean) |
 
 So `a :+: b :=: c :+: d` is `(a :+: b) :=: (c :+: d)`, and
 `motif :+: motif |>.transpose M2` transposes the whole sequence.
@@ -315,35 +332,34 @@ def echo (m : Line Pitch) : Line Pitch :=
   let soft := {| \pp $m |}
   m :+: soft
 
-def quality : Interval → Quality
+def quality : Interval -> Quality
   | ⟨0, 0⟩ => .perfect
   | ⟨2, 4⟩ => .major
   | _      => .minor
 
 def main : Score := {
   title := "Minuet in G", tempo := 112, meter := 3/4, key := .g .major,
-  parts := [ { instrument := .violin, staves := [violin |>.transpose P8] } ] }
+  parts := [ { instrument := "Violin", staves := [violin |>.transpose P8] } ] }
 
 end Minuet
 ```
 
 ---
 
-## 6. Open questions in this draft
+## 6. Settled questions
 
-1. **Numeric literals and `/`.** `3/4` must be a `Meter` in `meter := 3/4`, a
-   `Dur` elsewhere, a rational in arithmetic. Plan: Lean-style overloaded
-   literals (`OfNat`) and `/` as a type-class method, so the expected type
-   decides. To settle with the type checker.
-2. **`⟨ ⟩` and `∘` in ASCII.** Lean has no ASCII spelling for either; we offer
-   none. Fine if editors make them easy (Lean's `\<` and `\comp`
-   abbreviations).
-3. **Instrument names in `\instr`.** Lowercase words matched against the
-   instrument table without case (`\instr violin` → `Violin`); multi-word names
-   would need a `STRING`.
-4. **Comments inside blocks** use `--`; `-` also appears in `c-1`. Since `--`
-   cannot occur inside a `WORD`, there is no clash, but `c--1` would be read as
-   `c` followed by a comment. Acceptable?
-5. **Column rule 1** makes every top-level line that starts in column 1 a new
-   command. A long block must therefore indent its continuation lines (as all
-   examples do).
+1. **Numeric and string literals take their type from context.** `3/4` is a
+   `Meter` in `meter := 3/4`, a `Dur` where a duration is expected, and a
+   rational in arithmetic; `"Violin"` is an `Instrument` in
+   `instrument := "Violin"`. As in Lean, literals are overloaded through type
+   classes (`OfNat`, `OfScientific`, and one for strings) and `/` is a class
+   method; the expected type picks the instance, defaulting to `Nat`, rational
+   and `String`.
+2. **ASCII only** (§1.1), except `⟨ ⟩`, accepted explicitly. Other non-ASCII
+   only inside strings and comments.
+3. **Instrument names are strings**, in code and in marks: `"Violin"`,
+   `\instr "Violin"`. They are checked against the instrument table when the
+   score is lowered (an unknown name is an error then), so multi-word names need
+   no special syntax. `gm 40`, `drums` and `sfz "…"` stay keywords.
+4. **`--` comments inside blocks:** `c--1` reads as `c` and a comment. Accepted.
+5. **Column rule 1:** see §3.4 for the explanation and example.
