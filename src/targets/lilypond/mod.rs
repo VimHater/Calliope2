@@ -248,7 +248,20 @@ fn voice_body(
         .enumerate()
         .map(|(i, e)| Piece { at: e.at(), dur: e.dur(), what: matches!(e, Event::Chord { .. }).then_some(i) })
         .collect();
-    let toks = rhythm::layout(&pieces, bars).map_err(|e| TargetError::Unnotatable {
+    // Post-events: dynamics, then pedal, each attached to the first symbol
+    // starting at or after its time. Rests are cut at mark times so a mark
+    // inside a rest gets its own symbol.
+    let mut marks: Vec<(Time, String)> = Vec::new();
+    let has_dyn = score.lines.iter().any(|l| matches!(l, Line::Dyn { voice, .. } if *voice == v));
+    if has_dyn {
+        marks.extend(dynamics::level_marks(&perform::levels(score, v), bars));
+    }
+    if let Some(p) = pedal {
+        marks.extend(dynamics::pedal_marks(&pedal_spans(score, p)));
+    }
+    marks.sort_by_key(|m| m.0);
+    let cuts: Vec<Time> = marks.iter().map(|m| m.0).collect();
+    let toks = rhythm::layout(&pieces, bars, &cuts).map_err(|e| TargetError::Unnotatable {
         at: e.at,
         voice: v,
         reason: e.reason,
@@ -276,17 +289,6 @@ fn voice_body(
         chord_text.push(if names.len() == 1 { names.remove(0) } else { format!("<{}>", names.join(" ")) });
     }
 
-    // Post-events: dynamics, then pedal, each attached to the first symbol
-    // starting at or after its time.
-    let mut marks: Vec<(Time, String)> = Vec::new();
-    let has_dyn = score.lines.iter().any(|l| matches!(l, Line::Dyn { voice, .. } if *voice == v));
-    if has_dyn {
-        marks.extend(dynamics::level_marks(&perform::levels(score, v), bars));
-    }
-    if let Some(p) = pedal {
-        marks.extend(dynamics::pedal_marks(&pedal_spans(score, p)));
-    }
-    marks.sort_by_key(|m| m.0);
     let mut pending = marks.into_iter().peekable();
 
     let mut words: Vec<String> = Vec::new();
@@ -304,6 +306,16 @@ fn voice_body(
                 }
                 if tie {
                     w.push('~');
+                }
+                words.push(w);
+            }
+            Tok::BarRest { len, at } => {
+                let mut w = match Sym::exact(len) {
+                    Some(sym) => format!("R{}", sym.to_ly()),
+                    None => format!("R1*{}/{}", len.numer(), len.denom()),
+                };
+                while let Some((_, m)) = pending.next_if(|m| m.0 <= at) {
+                    w.push_str(&m);
                 }
                 words.push(w);
             }

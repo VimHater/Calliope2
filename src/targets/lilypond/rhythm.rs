@@ -10,8 +10,13 @@
 //!    (latest start first, then earliest end) until no event crosses its
 //!    edges and its events share one odd factor `q`. The bar end counts as a
 //!    beat.
-//! 3. **Symbols.** Largest symbol with up to two dots that fits. Outside
-//!    tuplets, an event that starts off the beat is split at the next beat.
+//! 3. **Symbols.** Notes: largest symbol with up to two dots that fits;
+//!    outside tuplets, a note that starts off the beat is split at the next
+//!    beat. Rests (outside tuplets) show the beats: an empty bar is one
+//!    [`Tok::BarRest`]; otherwise a rest first fills up to the next beat
+//!    with plain values, smallest first, then covers whole beats in aligned
+//!    groups (`r2` only on beats 1 or 3 of 4/4), then the part of a beat that
+//!    is left. Rests are never dotted except a compound meter's beat.
 //!
 //! Pure functions over times; no LilyPond syntax except [`Sym::to_ly`].
 
@@ -73,6 +78,8 @@ pub enum Tok {
     /// One symbol. `at` is its real start in score time; `tie` = the sound
     /// continues into the next symbol of the same `what`.
     Sym { what: Option<usize>, sym: Sym, at: Time, tie: bool },
+    /// A rest filling a whole bar of length `len` (LilyPond `R`).
+    BarRest { len: Time, at: Time },
     /// `\tuplet q/p {`.
     TupletOpen { q: u64, p: u64 },
     TupletClose,
@@ -96,8 +103,9 @@ pub fn beat(meter: (u32, u32)) -> Time {
 }
 
 /// Lay out `pieces` (gap-free from `@0`) over `bars`, padding with rests to
-/// the end of the last bar.
-pub fn layout(pieces: &[Piece], bars: &[Bar]) -> Result<Vec<Tok>, RhythmError> {
+/// the end of the last bar. Rests are cut at each time in `cuts` (where a
+/// dynamic or pedal mark needs a symbol to attach to).
+pub fn layout(pieces: &[Piece], bars: &[Bar], cuts: &[Time]) -> Result<Vec<Tok>, RhythmError> {
     let Some(last) = bars.last() else { return Ok(Vec::new()) };
     let total = last.end();
 
@@ -106,6 +114,20 @@ pub fn layout(pieces: &[Piece], bars: &[Bar]) -> Result<Vec<Tok>, RhythmError> {
     if voice_end < total {
         all.push(Piece { at: voice_end, dur: total - voice_end, what: None });
     }
+    let all: Vec<Piece> = all
+        .into_iter()
+        .flat_map(|p| {
+            let end = p.at + p.dur;
+            let mut inner: Vec<Time> = match p.what {
+                None => cuts.iter().copied().filter(|&c| p.at < c && c < end).collect(),
+                Some(_) => Vec::new(),
+            };
+            inner.sort();
+            inner.dedup();
+            let edges: Vec<Time> = std::iter::once(p.at).chain(inner).chain(std::iter::once(end)).collect();
+            edges.windows(2).map(|w| Piece { at: w[0], dur: w[1] - w[0], what: p.what }).collect::<Vec<_>>()
+        })
+        .collect();
 
     let per_bar = cut_at_barlines(&all, bars);
     let mut out = Vec::new();
@@ -260,6 +282,12 @@ fn try_span(segs: &[Seg], start: Time, end: Time) -> Option<Span> {
 // ---- step 3 ---------------------------------------------------------------
 
 fn bar_tokens(bar: &Bar, segs: &[Seg], out: &mut Vec<Tok>) -> Result<(), RhythmError> {
+    if let [seg] = segs
+        && seg.what.is_none()
+    {
+        out.push(Tok::BarRest { len: bar.len, at: bar.start });
+        return Ok(());
+    }
     let spans = find_spans(bar, segs)?;
     let beat = beat(bar.meter);
     let mut i = 0;
@@ -277,7 +305,10 @@ fn bar_tokens(bar: &Bar, segs: &[Seg], out: &mut Vec<Tok>) -> Result<(), RhythmE
             i = span.last;
         } else {
             let seg = &segs[i];
-            let syms = split(seg, seg.at - bar.start, seg.dur, Some(beat))?;
+            let syms = match seg.what {
+                Some(_) => split(seg, seg.at - bar.start, seg.dur, Some(beat))?,
+                None => rest_syms(seg, seg.at - bar.start, beat)?,
+            };
             push_syms(out, seg, &syms, Time::from_integer(1));
             i += 1;
         }
@@ -303,6 +334,86 @@ fn split(seg: &Seg, off: Time, dur: Time, beat: Option<Time>) -> Result<Vec<Sym>
     }
     greedy(seg, rest, &mut out)?;
     Ok(out)
+}
+
+/// Rest symbols for `seg` at offset `off` in its bar (see the module docs,
+/// step 3).
+fn rest_syms(seg: &Seg, off: Time, beat: Time) -> Result<Vec<Sym>, RhythmError> {
+    let zero = Time::default();
+    let end = off + seg.dur;
+    let mut out = Vec::new();
+    let mut pos = off;
+
+    // 1. Up to the next beat (or the end), smallest values first.
+    let to_beat = ((pos / beat).ceil() * beat).min(end);
+    aligned(seg, &mut pos, to_beat, |p| p - (p / beat).floor() * beat, &mut out)?;
+
+    // 2. Whole beats: groups of 2^k beats starting at a multiple of 2^k,
+    //    printable as one symbol (a dotted one only for a compound beat).
+    let compound = Sym::exact(beat).is_some_and(|s| s.dots > 0);
+    while end - pos >= beat {
+        let k_pos = (pos / beat).to_integer();
+        let left = ((end - pos) / beat).floor().to_integer();
+        let mut n = 1u64 << (63 - left.leading_zeros()); // largest power of two ≤ left
+        let sym = loop {
+            let len = beat * Time::from_integer(n);
+            if k_pos.is_multiple_of(n)
+                && let Some(sym) = Sym::exact(len)
+                && (sym.dots == 0 || (compound && sym.dots == 1))
+            {
+                break Some(sym);
+            }
+            if n == 1 {
+                break None;
+            }
+            n /= 2;
+        };
+        match sym {
+            Some(sym) => {
+                out.push(sym);
+                pos += sym.len();
+            }
+            // A beat that is no single symbol (5/16): plain values.
+            None => {
+                let to = pos + beat;
+                aligned(seg, &mut pos, to, |p| p - (p / beat).floor() * beat, &mut out)?;
+            }
+        }
+    }
+
+    // 3. What is left of the last beat, from its start.
+    aligned(seg, &mut pos, end, |p| p - (p / beat).floor() * beat, &mut out)?;
+    debug_assert!(pos == end && end - off > zero);
+    Ok(out)
+}
+
+/// Undotted symbols from `*pos` to `to`: each the largest power of two that
+/// fits and that `rel(*pos)` (the offset inside the beat) is a multiple of.
+fn aligned(
+    seg: &Seg,
+    pos: &mut Time,
+    to: Time,
+    rel: impl Fn(Time) -> Time,
+    out: &mut Vec<Sym>,
+) -> Result<(), RhythmError> {
+    while *pos < to {
+        let r = rel(*pos);
+        let sym = (0..=MAX_LOG)
+            .map(|log| Sym { log, dots: 0 })
+            .find(|s| s.len() <= to - *pos && (r / s.len()).is_integer());
+        let Some(sym) = sym else {
+            return Err(RhythmError {
+                at: seg.at,
+                reason: format!(
+                    "rest {} needs a value shorter than a 128th",
+                    crate::scoreir::print::fmt_time(seg.dur)
+                ),
+            });
+        };
+        out.push(sym);
+        *pos += sym.len();
+    }
+    Ok(())
 }
 
 /// Largest symbols first until `len` is used up.
@@ -376,6 +487,7 @@ mod tests {
                     let w = what.map_or("r".to_string(), |i| format!("n{i}:"));
                     format!("{w}{}{}", sym.to_ly(), if *tie { "~" } else { "" })
                 }
+                Tok::BarRest { len, .. } => format!("R{}", crate::scoreir::print::fmt_time(*len)),
                 Tok::TupletOpen { q, p } => format!("\\tuplet {q}/{p} {{"),
                 Tok::TupletClose => "}".into(),
                 Tok::Bar => "|".into(),
@@ -385,7 +497,7 @@ mod tests {
     }
 
     fn run(meter: (u32, u32), nbars: u32, spec: &[(Time, bool)]) -> String {
-        show(&layout(&pieces(spec), &bars(meter, nbars)).unwrap())
+        show(&layout(&pieces(spec), &bars(meter, nbars), &[]).unwrap())
     }
 
     #[test]
@@ -415,7 +527,7 @@ mod tests {
             2,
             &[(t(1, 12), true), (t(1, 12), true), (t(1, 12), true), (t(3, 8), true), (t(1, 8), false), (t(1, 2), true)],
         );
-        assert_eq!(s, "\\tuplet 3/2 { n0:8 n1:8 n2:8 } n3:4. r8 n4:4~ | n4:4 r2.");
+        assert_eq!(s, "\\tuplet 3/2 { n0:8 n1:8 n2:8 } n3:4. r8 n4:4~ | n4:4 r4 r2");
     }
 
     #[test]
@@ -449,7 +561,7 @@ mod tests {
         // Two triplets in one bar, two brackets.
         assert_eq!(
             run((4, 4), 1, &[te, te, te, (t(1, 2), false), te, te, te]),
-            "\\tuplet 3/2 { n0:8 n1:8 n2:8 } r2 \\tuplet 3/2 { n3:8 n4:8 n5:8 }"
+            "\\tuplet 3/2 { n0:8 n1:8 n2:8 } r4 r4 \\tuplet 3/2 { n3:8 n4:8 n5:8 }"
         );
         // 3/4: half-note triplet in beats 2-3 is not forced to start on beat 1.
         assert_eq!(
@@ -463,11 +575,11 @@ mod tests {
         let five = [(t(1, 20), true); 5];
         let mut spec = five.to_vec();
         spec.push((t(3, 4), false));
-        assert_eq!(run((4, 4), 1, &spec), "\\tuplet 5/4 { n0:16 n1:16 n2:16 n3:16 n4:16 } r2.");
+        assert_eq!(run((4, 4), 1, &spec), "\\tuplet 5/4 { n0:16 n1:16 n2:16 n3:16 n4:16 } r4 r2");
         // Triplet 8th + triplet quarter in one beat.
         assert_eq!(
             run((4, 4), 1, &[(t(1, 12), true), (t(1, 6), true), (t(3, 4), false)]),
-            "\\tuplet 3/2 { n0:8 n1:4 } r2."
+            "\\tuplet 3/2 { n0:8 n1:4 } r4 r2"
         );
     }
 
@@ -479,9 +591,45 @@ mod tests {
     }
 
     #[test]
+    fn rests_show_the_beats() {
+        let n = |d| (d, true);
+        let r = |d| (d, false);
+        // 4/4: half rest only on beats 1 or 3.
+        assert_eq!(run((4, 4), 1, &[n(t(1, 4)), r(t(3, 4))]), "n0:4 r4 r2");
+        assert_eq!(run((4, 4), 1, &[r(t(1, 2)), n(t(1, 2))]), "r2 n0:2");
+        assert_eq!(run((4, 4), 1, &[n(t(1, 4)), r(t(1, 2)), n(t(1, 4))]), "n0:4 r4 r4 n1:4");
+        assert_eq!(run((4, 4), 1, &[r(t(3, 4)), n(t(1, 4))]), "r2 r4 n0:4");
+        // Off the beat: fill to the beat smallest first, then whole beats.
+        assert_eq!(run((4, 4), 1, &[n(t(1, 16)), r(t(15, 16))]), "n0:16 r16 r8 r4 r2");
+        // Part of a beat left at the end: from the beat's start.
+        assert_eq!(run((4, 4), 1, &[r(t(7, 16)), n(t(9, 16))]), "r4 r8 r16 n0:16~ n0:2");
+        // 3/4: beats 2-3 as two quarters; beats 1-2 as a half.
+        assert_eq!(run((3, 4), 1, &[n(t(1, 4)), r(t(1, 2))]), "n0:4 r4 r4");
+        assert_eq!(run((3, 4), 1, &[r(t(1, 2)), n(t(1, 4))]), "r2 n0:4");
+        // 6/8: a dotted-quarter rest per beat; inside a beat, eighths.
+        assert_eq!(run((6, 8), 1, &[n(t(3, 8)), r(t(3, 8))]), "n0:4. r4.");
+        assert_eq!(run((6, 8), 1, &[n(t(1, 8)), r(t(5, 8))]), "n0:8 r8 r8 r4.");
+        // 12/8: two beats from beat 1 or 3 as a dotted half.
+        assert_eq!(run((12, 8), 1, &[r(t(3, 4)), n(t(3, 4))]), "r2. n0:2.");
+        // Empty bars, also when the voice ends early.
+        assert_eq!(run((4, 4), 2, &[n(t(1, 1))]), "n0:1 | R1");
+        assert_eq!(run((5, 8), 1, &[]), "R5/8");
+    }
+
+    #[test]
+    fn rests_are_cut_at_mark_times() {
+        // A mark on beat 4 of an empty bar: no bar rest, a rest starts there.
+        let toks = layout(&pieces(&[(t(1, 1), true)]), &bars((4, 4), 2), &[t(7, 4)]).unwrap();
+        assert_eq!(show(&toks), "n0:1 | r2 r4 r4");
+        // Cuts inside notes change nothing.
+        let toks = layout(&pieces(&[(t(1, 1), true)]), &bars((4, 4), 1), &[t(1, 2)]).unwrap();
+        assert_eq!(show(&toks), "n0:1");
+    }
+
+    #[test]
     fn padding_and_empty_voice() {
-        assert_eq!(run((3, 4), 2, &[]), "r2. | r2.");
-        assert_eq!(layout(&[], &[]).unwrap(), []);
+        assert_eq!(run((3, 4), 2, &[]), "R3/4 | R3/4");
+        assert_eq!(layout(&[], &[], &[]).unwrap(), []);
     }
 
     #[test]
@@ -491,17 +639,17 @@ mod tests {
         let s = run((4, 4), 2, &[(t(5, 6), false), (t(1, 3), true), (t(5, 6), false)]);
         assert_eq!(s, "\\tuplet 3/2 { r1 r4 n0:4~ } | \\tuplet 3/2 { n0:4 r1 r4 }");
         // Triplet and quintuplet in one beat: no bracket fits.
-        let e = layout(&pieces(&[(t(1, 12), true), (t(1, 20), true), (t(7, 60), true), (t(3, 4), false)]), &bars((4, 4), 1))
+        let e = layout(&pieces(&[(t(1, 12), true), (t(1, 20), true), (t(7, 60), true), (t(3, 4), false)]), &bars((4, 4), 1), &[])
             .unwrap_err();
         assert!(e.reason.contains("tuplet"), "{e:?}");
         // Too short.
-        let e = layout(&pieces(&[(t(1, 256), true), (t(255, 256), false)]), &bars((4, 4), 1)).unwrap_err();
+        let e = layout(&pieces(&[(t(1, 256), true), (t(255, 256), false)]), &bars((4, 4), 1), &[]).unwrap_err();
         assert!(e.reason.contains("128th"), "{e:?}");
     }
 
     #[test]
     fn tuplet_token_times_are_real() {
-        let toks = layout(&pieces(&[(t(1, 12), true), (t(1, 12), true), (t(1, 12), true), (t(3, 4), false)]), &bars((4, 4), 1))
+        let toks = layout(&pieces(&[(t(1, 12), true), (t(1, 12), true), (t(1, 12), true), (t(3, 4), false)]), &bars((4, 4), 1), &[])
             .unwrap();
         let ats: Vec<Time> = toks
             .iter()
@@ -510,6 +658,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ats, [t(0, 1), t(1, 12), t(1, 6), t(1, 4)]); // r2. at 1/4
+        assert_eq!(ats, [t(0, 1), t(1, 12), t(1, 6), t(1, 4), t(1, 2)]); // r4 r2
     }
 }

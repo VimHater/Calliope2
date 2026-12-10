@@ -326,8 +326,30 @@ few symbols as possible, by two rules:
 ```
 
 Rule 2 is a style choice (some editors print the off-beat quarter as one symbol);
-it lives in one function so it can change. Rests follow the same rules without
-ties.
+it lives in one function so it can change.
+
+**Rests** follow their own rules, so the beats stay visible:
+
+1. A bar with no notes is one bar rest `R` (`R1`, `R2.`, `R1*5/8`), centred.
+2. A rest that starts off the beat first fills up to the next beat with plain
+   values, smallest first: `r16 r8` (not `r8.`).
+3. Then whole beats, in groups of 2, 4, … beats that start on a multiple of the
+   group size: in `4/4` a half rest only on beats 1 or 3, so beats 2–4 are
+   `r4 r2` and beats 2–3 are `r4 r4`.
+4. Then what is left of the last beat, from the beat's start: `r8 r16`.
+
+A rest is first cut where a dynamic or pedal mark falls inside it, so the
+mark gets its own symbol: a pedal change on beat 4 of an empty `4/4` bar gives
+`r2 r4 r4\sustainOn`, not a bar rest with the mark pushed to the next note.
+
+Rests are never dotted, except one beat of a compound meter (`r4.` in `6/8`) or
+a group of those (`r2.` for two beats of `12/8`). Rests inside tuplet brackets
+use rule 1 of the note rules.
+
+```
+4/4:  c'4 r2.    →  c'4 r4 r2
+      c'4 r2 c'4 →  c'4 r4 r4 c'4
+```
 
 #### Worked example
 
@@ -344,10 +366,11 @@ IR, `4/4`, one voice:
 
 1. Barline: B5 → `1/4` tied to `1/4` in bar 2.
 2. Tuplet: beat 1 holds `1/12`s → `\tuplet 3/2 { e''8 fis'' g'' }`.
-3. Symbols: A5 `3/8` on a beat → `a''4.`; gap → `r8`; B5 → `b''4~ | b''4`.
+3. Symbols: A5 `3/8` on a beat → `a''4.`; gap → `r8`; B5 → `b''4~ | b''4`;
+   padding after it → `r4 r2` (a half rest on beat 3, not `r2.`).
 
 ```lilypond
-\tuplet 3/2 { e''8 fis'' g'' } a''4. r8 b''4~ | b''4 …
+\tuplet 3/2 { e''8 fis'' g'' } a''4. r8 b''4~ | b''4 r4 r2
 ```
 
 Bar 1 sums to `1/4 + 3/8 + 1/8 + 1/4 = 1`.

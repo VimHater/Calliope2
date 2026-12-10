@@ -67,7 +67,7 @@ fn title_and_escaping() {
 fn worked_example_voice() {
     // docs/targets.md §5.3, as written by the whole writer.
     let out = ly_of("@0 1/12 1 E5\n@1/12 1/12 1 F#5\n@1/6 1/12 1 G5\n@1/4 3/8 1 A5\n@3/4 1/2 1 B5\n").unwrap();
-    assert!(out.contains("\\tuplet 3/2 { e''8 fis''8 g''8 } a''4. r8 b''4~ |\n        b''4 r2.\n"), "{out}");
+    assert!(out.contains("\\tuplet 3/2 { e''8 fis''8 g''8 } a''4. r8 b''4~ |\n        b''4 r4 r2\n"), "{out}");
 }
 
 #[test]
