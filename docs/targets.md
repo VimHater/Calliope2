@@ -1,6 +1,6 @@
 # Targets — implementation plan
 
-Status: plan · 2026-11-28 · depends on: [`scoreir.md`](scoreir.md)
+Status: phases 1–3 implemented · 2026-12-10 · depends on: [`scoreir.md`](scoreir.md)
 
 A **target** turns a well-formed Score IR into an output. Every target reads only
 the Score IR and the shared layers below (`scoreir.md` §6); none sees the Music IR or the
@@ -24,14 +24,14 @@ Score IR ──► perform ─┼─► audio     → .wav / live playback ─�
 | 1 ✓ | `perform` + instrument table | — (shared layer) | — | overlapping same-key notes |
 | 1 ✓ | **MIDI** | `.mid` | — | channel allocation |
 | 2 ✓ | **LilyPond** | `.ly` (+ `.pdf`/`.svg`/`.png` if `lilypond` is installed) | — | spelling durations into notatable values |
-| 3 | **Audio** | `.wav`, live playback | miniaudio, tsf, sfizz | FFI, sample-accurate events, dynamics per voice |
+| 3 ✓ | **Audio** | `.wav`, playback | miniaudio (playback only) | SoundFont synthesis, timing, levels |
 | 4 | **Visualizer** | window | raylib | sync to the audio playhead |
 | later | MusicXML export, video export | `.musicxml`, `.mp4` | — / ffmpeg | — |
 
-Order rationale: phases 1–2 are pure Rust (no C toolchain, fast tests). MIDI comes
-first because it is the smallest target and is audible in any player, so it checks
-the whole chain early. LilyPond is pure Rust but the hardest algorithm. Native audio
-comes after the shared layers are stable, so FFI work does not churn.
+Order rationale: MIDI came first because it is the smallest target and is audible
+in any player, so it checks the whole chain early. LilyPond is pure Rust but the
+hardest algorithm. Audio came after the shared layers were stable; synthesis is
+pure Rust (rustysynth), and the only C code is the miniaudio playback shim.
 
 ---
 
@@ -52,30 +52,30 @@ src/
       pitch.rs             spelled pitch → LilyPond name (C4 → c', Eb4 → ees')
       rhythm.rs            durations → note values, ties, dots, tuplets
       dynamics.rs          levels() → marks and hairpins
-    audio/                 [feature "audio"]
-      mod.rs               render(), write_wav(), Playback
-      ffi.rs               extern "C" declarations (shim + tsf + sfizz)
-      synth.rs             trait Synth; TsfSynth, SfizzSynth
-      mix.rs               render units, gain, limiter
+    audio.rs               render() with rustysynth, wav(), play() via the shim
   bin/
     calliope.rs            CLI: input .sir → output picked by extension
 native/
-  audio_shim.c             tiny C API over miniaudio (encoder + device)
-  tsf_impl.c               #define TSF_IMPLEMENTATION
-  miniaudio_impl.c         #define MINIAUDIO_IMPLEMENTATION
-third_party/               copied from the C++ prototype (headers + prebuilt libs)
-build.rs                   compiles native/*.c with `cc`, links sfizz (feature "audio")
+  play.c                   miniaudio playback shim: one blocking function
+third_party/
+  miniaudio/               miniaudio.h v0.11.26 + LICENSE (vendored)
+  soundfonts/              GeneralUser GS .sf2 + LICENSE (embedded)
+build.rs                   compiles native/play.c with `cc`
 ```
 
-**Cargo features.** `audio` (miniaudio + tsf + sfizz) and `visual` (raylib) are off
-by default. `cargo test` without features builds no C code and needs no prebuilt
-libraries. The CLI enables both.
+**No cargo features for audio.** Audio is always built. It needs a C compiler
+for the miniaudio shim, which every machine that can link Rust already has
+(gcc/clang on Linux and macOS, MSVC Build Tools on Windows). The visualizer may
+get a `visual` feature (raylib) in phase 4.
 
 **No `bindgen`.** miniaudio's structs (`ma_device_config` and friends) are large
-and version-dependent, so Rust does not bind them. Instead `native/audio_shim.c`
-exposes ~6 plain functions (open/close a device with a pull callback, write a WAV
-from an `f32` buffer). tsf and sfizz have small, plain C APIs (~10 functions each,
-see the old `backend/audio.cpp`), declared by hand in `ffi.rs`.
+and version-dependent, so Rust does not bind them. `native/play.c` exposes one
+plain function, declared by hand in `audio.rs`:
+
+```c
+int calliope_play(const float *frames, uint64_t n_frames, uint32_t rate, int null_backend);
+const char *calliope_play_error(int result);
+```
 
 ---
 
@@ -92,9 +92,10 @@ pub fn lookup(name: &str) -> Option<&'static InstrumentInfo>;
 
 pub fn gm_program(i: &Instrument) -> Result<Option<u8>, TargetError>;   // done (phase 1)
 
-pub enum Resolved { Gm(u8), Sfz(PathBuf), Drums }                       // phase 3
-pub fn resolve(i: &Instrument, opts: &ResolveOptions) -> Result<Resolved, TargetError>;
 ```
+
+The `.sfz` paths are kept for a later sample-library renderer (SSO through
+sfizz); the SoundFont renderer of phase 3 uses only `gm`.
 
 An unknown `Named` instrument is an error here (the Score IR deliberately does not
 check names). A part with no `instr` line plays `Piano` until its first one.
@@ -405,97 +406,104 @@ installed. Rhythm steps 1–3 have unit tests in `rhythm.rs`.
 
 ---
 
-## 6. Audio (`audio/`) — phase 3, feature `audio`
+## 6. Audio (`audio.rs`) — phase 3
 
 ### 6.1 Pipeline
 
 ```
-Performance ──► render units ──► Synth per unit ──► mix (gain, limiter) ──► f32 stereo
-                                                                             ├─► WAV (shim encoder)
-                                                                             └─► device (shim callback)
+Performance ──► rustysynth (one synth, 16 MIDI channels) ──► f32 stereo (Pcm)
+                                                              ├─► wav()  → 16-bit PCM .wav
+                                                              └─► play() → native/play.c → miniaudio device
 ```
 
 ```rust
-pub struct AudioOptions { pub sample_rate: u32, pub sso_dir: Option<PathBuf>, pub sf2: Option<PathBuf> }
+pub static GENERAL_USER_GS: &[u8];                 // the embedded .sf2
 pub struct Pcm { pub sample_rate: u32, pub frames: Vec<[f32; 2]> }
-pub fn render(score: &Score, opts: &AudioOptions) -> Result<Pcm, TargetError>;
-pub fn write_wav(pcm: &Pcm, path: &Path) -> Result<(), TargetError>;
-pub fn play(score: &Score, opts: &AudioOptions) -> Result<Playback, TargetError>;
+pub struct Rendered { pub pcm: Pcm, pub warnings: Vec<String> }
+pub fn load_soundfont(bytes: &[u8]) -> Result<Arc<SoundFont>, TargetError>;
+pub fn render(score: &Score, font: &Arc<SoundFont>, sample_rate: u32) -> Result<Rendered, TargetError>;
+pub fn wav(pcm: &Pcm) -> Result<Vec<u8>, TargetError>;
+pub fn play(pcm: &Pcm, from_frame: usize, device: Device) -> Result<(), TargetError>;
 ```
 
-### 6.2 Synths
+### 6.2 Synth
 
-```rust
-trait Synth {
-    fn note_on(&mut self, channel: u8, key: u8, vel: u8);
-    fn note_off(&mut self, channel: u8, key: u8);
-    fn cc(&mut self, channel: u8, cc: u8, value: u8);
-    fn render(&mut self, out: &mut [[f32; 2]]);   // any length
-    fn active_voices(&self) -> usize;              // for the release tail
-}
-```
+**rustysynth** (pure Rust port of MeltySynth, MIT, no dependencies) plays the
+SoundFont. One synthesizer renders the whole score on the same channels as MIDI
+(`midi::channels`: melodic groups on 0–15 skipping 9, drums on 9 with bank 128):
 
-| Synth | Used for | Notes |
-|---|---|---|
-| `SfizzSynth` | named instruments with an SSO `.sfz`, `sfz "…"` | one instrument per instance; `sfizz_send_cc` for CC 64 |
-| `TsfSynth` | `gm n`, drums, named instruments without SSO | one instance, **one MIDI channel per voice**: tsf handles CC 64 (sustain) and CC 11 (expression) per channel natively |
+| `PerfKind` | Synth call |
+|---|---|
+| `Instrument` | program change to `gm_program`; `drums` sends nothing (channel 9 is the kit) |
+| `NoteOn` / `NoteOff` | `note_on` / `note_off` |
+| `Pedal` | CC 64 (127 / 0) |
+| `Level` | CC 11 (expression), so `dyn` affects sounding notes too |
 
-**Sample accuracy.** The prototype rendered fixed blocks and moved every tsf event
-to the block start (~12 ms jitter). Here the renderer splits each block at event
-times: render up to the event, apply it, continue. sfizz also takes a per-event
-sample delay.
+An `sfz "…"` instrument has no SoundFont preset: it plays as Piano (program 0)
+with a warning. Sample libraries (SSO through sfizz) are a later addition.
 
-**Release tail.** After the last note-off, keep rendering until
-`active_voices() == 0`, capped at 10 s (as in the prototype).
+**Timing.** Event times go through `TempoMap::seconds` to frames,
+`round(seconds · rate)`. The synth renders in blocks of 32 frames and applies an
+event at the next block, so an event can sound up to 0.7 ms late at 48 kHz.
 
-### 6.3 Dynamics per voice
+**Tail.** After the score's end, rendering continues until a 0.1 s stretch is
+below −80 dBFS, at most 10 s, so releases and reverb are not cut off.
 
-`dyn` is per voice, but an sfizz instance plays all voices of its instrument, and
-SSO patches generally do not respond to CC 11. So for sfizz:
+**Polyphony** is 256 voices (rustysynth's default of 64 is too few for a pedalled
+piano).
 
-- **render unit** = voices with the same `.sfz` *and* the same `levels()` step
-  function (usually: all voices of one instrument);
-- each unit gets its own sfizz instance; the mixer applies `level / 127` as gain,
-  ramped over ~5 ms at each step to avoid clicks.
+### 6.3 Level
 
-tsf needs none of this: CC 11 per channel.
+A fixed master gain (rustysynth master volume 2.0, i.e. +12 dB over its
+default): a single `vel=80` piano note peaks around −14 dBFS, the examples peak
+between −13 and −3 dBFS. The gain is fixed rather than normalized per piece, so a
+`pp` piece stays quieter than an `ff` one. If a mix would still clip, the whole
+render is scaled to a −0.2 dBFS peak and a warning says by how much.
 
-Cost: each sfizz instance preloads its samples. Pieces where every voice has its
-own dynamics will use more memory; measure on a real piece before optimising.
+### 6.4 Output
 
-### 6.4 Mixing and output
+**WAV:** 16-bit PCM stereo, written in Rust (44-byte header, no library).
+Samples are clamped to ±1. More than 4 GiB of data (about 6 hours at 48 kHz) is
+an error.
 
-Sum all units, then a peak limiter (prototype: hard clip at ±1; plan: same, plus
-an optional `--normalize`). WAV: 32-bit float stereo via the shim.
+**Playback:** the whole piece is rendered first, then `native/play.c` plays the
+buffer and blocks until it has finished. The device callback only copies frames,
+so playback cannot stutter on slow synthesis. miniaudio picks the system's
+default output (WASAPI, CoreAudio, PipeWire/PulseAudio/ALSA) and loads that
+backend at run time, so building needs no audio headers. The shim is compiled
+with only playback (`MA_NO_DECODING`, `MA_NO_ENGINE`, …). `play --from TIME`
+starts at that score time.
 
-**Live playback** (`Playback`): render on a background thread into a growing
-buffer; the device callback (shim) reads from it via an atomic cursor. Pause =
-callback outputs silence; seek = move the cursor (waits if not yet rendered).
-Same design as the prototype's `play_start` / `playback_seek`, which worked.
+Rendering first costs a short wait before sound starts (about 0.2 s for the
+examples in a debug build). If long pieces make that wait noticeable, render on
+a thread into a growing buffer and let the callback follow it.
 
 ### 6.5 Native build (`build.rs`)
 
-- `cc` compiles `native/miniaudio_impl.c`, `native/tsf_impl.c`,
-  `native/audio_shim.c`.
-- Linux: link the sfizz + absl static archives from `third_party/libs/sfizz/linux`
-  inside `-Wl,--start-group … --end-group` (circular dependencies, as in the
-  prototype's CMake) plus `stdc++`, `pthread`, `dl`, `m`.
-- Windows (MSVC): `sfizz.lib` + copy `sfizz.dll` next to the binary. Second
-  priority after Linux.
+`cc` compiles `native/play.c` (which includes `third_party/miniaudio/miniaudio.h`
+with `MINIAUDIO_IMPLEMENTATION`) at `-O2` even in debug builds, with warnings
+off for the vendored code. Links `pthread`, `m`, `dl` on Linux and the BSDs, and
+the CoreFoundation, CoreAudio and AudioToolbox frameworks on macOS; Windows
+needs nothing extra. Debug builds compile rustysynth at `opt-level = 3`
+(`[profile.dev.package.rustysynth]`), otherwise rendering is ~30× slower.
+
+**miniaudio pin:** v0.11.26, commit `877ea4a7c2601c7b0f2a44e83dfac42e6470fea6`,
+`miniaudio.h` sha256 `6b376c7f…5e45cb6c30b97ef0f3c9c3e0e`. License: public domain
+or MIT-0, at the reader's choice (`third_party/miniaudio/LICENSE`).
 
 ### 6.6 Sound files
 
-- SSO library (2.6 GB): not in the repo. Found via `--sso-dir`, then an
-  environment variable, then a default path. Missing SSO → those instruments fall
-  back to tsf with their GM program, with a warning.
-- Built-in GM soundfont: **GeneralUser GS** (32.3 MB), embedded with
-  `include_bytes!` and loaded with `tsf_load_memory`, so audio always works with
-  zero setup. Plays `gm n` (bank 0), `drums` (bank 128, Standard kit) and named
-  instruments when SSO is missing. `--sf2 FILE` replaces it at runtime. See §10.3.
+The built-in **GeneralUser GS** (§10.3) is embedded with `include_bytes!` and
+parsed at each render (about 0.1 s), so audio works with no setup. `--sf2 FILE`
+uses another SoundFont 2 file instead.
 
-**Tests.** Render each example to PCM with the tsf fallback only (deterministic):
-check length (= `seconds(end)` + tail), that onsets produce energy at the expected
-sample positions, and no NaN / clipping. No golden audio files.
+**Tests** (`tests/targets_audio.rs`, `tests/cli.rs`): every example renders
+(length ≥ the score, tail capped, finite samples, peak in range); silence before
+the first onset and sound within 20 ms after it; the tail ends in silence; `dyn`
+lowers the level; drums and program changes sound; renders are deterministic;
+`sfz` falls back with a warning; `build -o x.wav` equals `audio::wav`; `play`
+runs on miniaudio's null device (`CALLIOPE_NULL_AUDIO=1`, real time, silent).
+No golden audio files.
 
 ---
 
@@ -503,9 +511,9 @@ sample positions, and no NaN / clipping. No golden audio files.
 
 Separate binary (`src/bin/calliopev.rs`), raylib via hand-written bindings (plain
 C structs). Reads `notation::parts()` for lanes, `Score::voices()` for notes,
-`TempoMap` for x-positions, `Playback` for the playhead. Port the prototype's two
-modes (DAW lanes, falling-notes piano) and transport keys. Planned in detail when
-phase 3 is done.
+`TempoMap` for x-positions, and a playhead, which needs `audio::play` to report
+its position (today it blocks until the end). Port the prototype's two modes (DAW
+lanes, falling-notes piano) and transport keys. Not planned in detail yet.
 
 ---
 
@@ -519,7 +527,7 @@ file. `FILE` / `OUT` may be `-` for stdin / stdout, so a generator can pipe in:
 calliope check FILE...                 check each file against the §4 rules
 calliope fmt [--check] FILE...         rewrite each file in canonical form (in place)
 calliope build FILE -o OUT [options]   convert; target picked by OUT's extension
-calliope play FILE [options]           live playback (phase 3)
+calliope play FILE [options]           render, then play on the default device
 ```
 
 **`check`** parses and validates every file, printing each problem rustc-style
@@ -541,7 +549,7 @@ then writes via `OUT.tmp` + rename so a failure never leaves a partial file.
 | `.mid`, `.midi` / `mid` | MIDI | done |
 | `.ly` / `ly` | LilyPond text | done |
 | `.pdf` `.svg` `.png` | LilyPond text, then the `lilypond` program; without it, writes `OUT.ly` and exits 2 | done |
-| `.wav` / `wav` | audio render | phase 3 |
+| `.wav` / `wav` | audio render (16-bit PCM stereo) | done |
 
 | Flag | Meaning |
 |---|---|
@@ -549,11 +557,14 @@ then writes via `OUT.tmp` + rename so a failure never leaves a partial file.
 | `--format F` | overrides the extension |
 | `--tpq N` | MIDI ticks per quarter, `1..=32767`, default 480 |
 | `--title TEXT` | title above the score (LilyPond outputs) |
-| `--sso DIR` | SSO root (also env `CALLIOPE_SSO`); audio, phase 3 |
-| `--sf2 FILE` | General MIDI soundfont; audio, phase 3 |
-| `--rate HZ` | sample rate, default 48000; audio, phase 3 |
+| `--sf2 FILE` | SoundFont 2 file instead of the built-in GeneralUser GS (audio) |
+| `--rate HZ` | sample rate, `16000..=192000`, default 48000 (audio) |
 
-**`play`** takes `--sso`, `--sf2`, `--rate` and `--from TIME`; a stub until phase 3.
+**`play`** takes `--sf2`, `--rate` and `--from TIME` (`@3/2`, `3/2` or `2`, in
+whole notes; after the score's end is a usage error). Audio warnings (an `sfz`
+instrument played as Piano, a mix scaled down) go to stderr as
+`file: warning: …` and do not change the exit code. A bad SoundFont or no audio
+device is exit 2.
 
 **Exit codes:** 0 success; 1 bad input (parse error, rule violation, target error
 such as an unknown instrument); 2 usage error, I/O error or a format not
@@ -578,7 +589,7 @@ pub enum TargetError {
     Unnotatable { at: Time, voice: Voice, reason: String },
     LilypondNotFound,
     Lilypond { status: Option<i32>, stderr: String },   // None: killed by a signal
-    Synth(String),                        // sfizz/tsf load failure (phase 3)
+    Audio(String),                        // bad SoundFont, sample rate, audio device
     Io(String),                           // message; keeps TargetError: PartialEq
 }
 ```
@@ -596,21 +607,23 @@ pub enum TargetError {
    the pedal-span merging and "identical spans" rules are gone. Implemented.
 2. **Windows.** Decided: no Unix-only APIs or libraries anywhere (no
    `std::os::unix`, no POSIX-only C calls in the shim; paths via `std::path`).
-   Builds and CI target Linux for now; Windows (MSVC) builds come after phase 3.
+   Builds and CI target Linux for now; Windows (MSVC) builds are next. The
+   audio code was chosen for this: rustysynth is pure Rust and miniaudio
+   supports WASAPI and needs no import libraries.
 3. **Built-in soundfont.** Decided: embed **GeneralUser GS** by S. Christian
    Collins (full GM bank 0 + variation banks, 13 drum kits; 32.3 MB).
    - **Pinned file:** `GeneralUser-GS.sf2` from
      `github.com/mrbumpy409/GeneralUser-GS` at commit `9704918364` (v2.0.3; the
      file's own name field says "2.0.3 BETA"), sha256
      `9575028c…52688cfe`. The repo has no tagged releases, so the commit and hash
-     are the pin; `build.rs` checks the hash.
+     are the pin (not checked at build time).
    - **Where:** `third_party/soundfonts/GeneralUser-GS.sf2` and
      `GeneralUser-GS.LICENSE.txt` (upstream `documentation/LICENSE.txt`),
      committed directly to git (no LFS).
    - **License (v2.0):** "You may use GeneralUser GS without restriction for your
      own music creation, private or commercial", and "feel free to use it in your
      software projects, and to modify the SoundFont bank". No attribution
-     required; we still credit it in `calliope --licenses`. Modifying or
+     required; we credit it here and in the license file next to it. Modifying or
      converting (e.g. to SF3) is allowed.
    - **Caveat:** the author cannot be fully sure of every sample's origin (personal
      project since 2000, no complaints since). Accepted.

@@ -5,6 +5,7 @@
 //! not in the IR: [`perform`] for the sounding targets, [`notation`] for the
 //! printed and drawn ones.
 
+pub mod audio;
 pub mod instruments;
 pub mod lilypond;
 pub mod midi;
@@ -36,6 +37,8 @@ pub enum TargetError {
     LilypondNotFound,
     /// `lilypond` failed.
     Lilypond { status: Option<i32>, stderr: String },
+    /// Rendering or playing audio (bad SoundFont, sample rate, device).
+    Audio(String),
     /// Reading or writing a file.
     Io(String),
 }
@@ -73,6 +76,7 @@ impl fmt::Display for TargetError {
                 let code = status.map_or("a signal".to_string(), |c| format!("exit code {c}"));
                 write!(f, "lilypond failed with {code}:\n{}", stderr.trim_end())
             }
+            TargetError::Audio(msg) => write!(f, "audio: {msg}"),
             TargetError::Io(msg) => f.write_str(msg),
         }
     }

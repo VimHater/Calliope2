@@ -10,7 +10,7 @@
 
 use super::TargetError;
 use super::instruments::gm_program;
-use super::perform::{PerfKind, perform};
+use super::perform::{PerfKind, Performance, perform};
 use crate::scoreir::print::fmt_time;
 use crate::scoreir::{Line, Mode, Score, Time};
 
@@ -42,17 +42,7 @@ pub fn write(score: &Score, opts: &MidiOptions) -> Result<Vec<u8>, TargetError> 
         return Err(TargetError::MidiLimit(format!("ticks per quarter {tpq} not in 1..=32767")));
     }
 
-    // Channels.
-    let melodic = perf.groups.iter().filter(|g| !g.drums).count();
-    if melodic > 15 {
-        return Err(TargetError::TooManyChannels(melodic));
-    }
-    let mut free = (0u8..16).filter(|&c| c != DRUM_CHANNEL);
-    let channels: Vec<u8> = perf
-        .groups
-        .iter()
-        .map(|g| if g.drums { DRUM_CHANNEL } else { free.next().expect("checked above") })
-        .collect();
+    let channels = channels(&perf)?;
 
     let mut tracks = vec![conductor(score, tpq)?];
     for (g, group) in perf.groups.iter().enumerate() {
@@ -92,6 +82,22 @@ pub fn write(score: &Score, opts: &MidiOptions) -> Result<Vec<u8>, TargetError> 
         out.extend_from_slice(&body);
     }
     Ok(out)
+}
+
+/// MIDI channel (0-based) of each group: melodic groups get 0–15 skipping
+/// [`DRUM_CHANNEL`], in group order; drum groups all get [`DRUM_CHANNEL`].
+/// Shared with the audio renderer, which drives one 16-channel synth.
+pub fn channels(perf: &Performance) -> Result<Vec<u8>, TargetError> {
+    let melodic = perf.groups.iter().filter(|g| !g.drums).count();
+    if melodic > 15 {
+        return Err(TargetError::TooManyChannels(melodic));
+    }
+    let mut free = (0u8..16).filter(|&c| c != DRUM_CHANNEL);
+    Ok(perf
+        .groups
+        .iter()
+        .map(|g| if g.drums { DRUM_CHANNEL } else { free.next().expect("checked above") })
+        .collect())
 }
 
 /// Track 0: tempo, meter and key lines in score order.

@@ -1,6 +1,7 @@
 //! The `calliope` binary, run as a process.
 
 use calliope::scoreir::parse;
+use calliope::targets::audio;
 use calliope::targets::midi::{MidiOptions, write};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -230,7 +231,7 @@ fn build_errors() {
     let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.foo"]);
     assert_eq!(code(&o), 2);
     assert!(stderr(&o).contains("cannot tell the format of `x.foo`"));
-    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.wav"]);
+    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.wav", "--rate", "8000"]);
     assert_eq!(code(&o), 2);
     let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.mid", "--tpq", "0"]);
     assert_eq!(code(&o), 2);
@@ -267,10 +268,72 @@ fn build_lilypond() {
 }
 
 #[test]
-fn play_is_a_stub_and_usage_errors_are_2() {
-    let o = run(&["play", s(&example("01_scale.sir"))]);
+fn build_wav() {
+    let dir = scratch("build_wav");
+    let src = example("07_drums.sir");
+    let score = parse(&std::fs::read_to_string(&src).unwrap()).unwrap();
+
+    // Same bytes as the library, at the requested rate.
+    let out = dir.join("a.wav");
+    let o = run(&["build", s(&src), "-o", s(&out), "--rate", "22050"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let font = audio::load_soundfont(audio::GENERAL_USER_GS).unwrap();
+    let pcm = audio::render(&score, &font, 22050).unwrap().pcm;
+    assert_eq!(std::fs::read(&out).unwrap(), audio::wav(&pcm).unwrap());
+
+    // An sfz instrument: rendered with a warning.
+    let o = calliope(
+        &["build", "-", "-o", "-", "--format", "wav"],
+        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n@0 part 1 \"P\"\n@0 voice 1 1\n@0 instr 1 sfz \"a.sfz\"\n@0 1/4 1 C4\n",
+    );
+    assert_eq!(code(&o), 0);
+    assert!(o.stdout.starts_with(b"RIFF"));
+    assert!(stderr(&o).starts_with("<stdin>: warning: part 1 (P): `sfz \"a.sfz\"`"), "{}", stderr(&o));
+
+    // --sf2 that is not a SoundFont.
+    let bad = dir.join("bad.sf2");
+    std::fs::write(&bad, b"nope").unwrap();
+    let o = run(&["build", s(&src), "-o", s(&dir.join("b.wav")), "--sf2", s(&bad)]);
     assert_eq!(code(&o), 2);
-    assert!(stderr(&o).contains("phase 3"));
+    assert!(stderr(&o).contains("bad.sf2: audio: cannot read the SoundFont"), "{}", stderr(&o));
+    assert!(!dir.join("b.wav").exists());
+}
+
+/// Plays on miniaudio's null device (real time, silent).
+fn play(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_calliope"))
+        .arg("play")
+        .args(args)
+        .env("CALLIOPE_NULL_AUDIO", "1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn play_on_the_null_device() {
+    let dir = scratch("play_on_the_null_device");
+    let file = dir.join("short.sir");
+    std::fs::write(
+        &file,
+        "@0 tempo 1/4 = 240\n@0 meter 4/4\n@0 key C major\n@0 part 1 \"P\"\n@0 voice 1 1\n@0 1/8 1 C4\n@1/8 1/8 1 E4\n",
+    )
+    .unwrap();
+    let o = play(&[s(&file)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = play(&[s(&file), "--from", "@1/8"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+
+    let o = play(&[s(&file), "--from", "@1"]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(stderr(&o), "calliope: --from @1 is after the end of the piece (@1/4)\n");
+    let o = play(&[s(&file), "--from", "soon"]);
+    assert_eq!(code(&o), 2);
+    let o = play(&[s(&example("90_invalid.sir"))]);
+    assert_eq!(code(&o), 1);
+}
+
+#[test]
+fn usage_errors_are_2() {
     assert_eq!(code(&run(&[])), 2);
     assert_eq!(code(&run(&["check"])), 2);
     assert_eq!(code(&run(&["--version"])), 0);

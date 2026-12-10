@@ -5,7 +5,7 @@
 //! calliope check FILE...                 check each file against the §4 rules
 //! calliope fmt [--check] FILE...         rewrite each file in canonical form
 //! calliope build FILE -o OUT [options]   convert; target picked by OUT's extension
-//! calliope play FILE [options]           live playback (phase 3)
+//! calliope play FILE [options]           render and play through the default device
 //! ```
 //!
 //! `FILE` and `OUT` may be `-` for stdin / stdout. Exit codes: [`SUCCESS`],
@@ -14,6 +14,7 @@
 
 use crate::scoreir::{ParseError, Score, Violation, parse_with_lines, print, validate};
 use crate::targets::TargetError;
+use crate::targets::audio::{self, Device, Pcm};
 use crate::targets::lilypond::{self, LyFormat, LyOptions};
 use crate::targets::midi::{self, MidiOptions};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -67,7 +68,7 @@ pub enum Command {
         #[command(flatten)]
         audio: AudioArgs,
     },
-    /// Play a score live (not implemented yet: phase 3).
+    /// Render a score and play it through the default audio device.
     Play {
         /// `.sir` file (`-` for stdin).
         input: PathBuf,
@@ -96,14 +97,12 @@ pub struct LyArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct AudioArgs {
-    /// Sonatina Symphonic Orchestra root, for named instruments and `sfz` paths.
-    #[arg(long, value_name = "DIR", env = "CALLIOPE_SSO")]
-    pub sso: Option<PathBuf>,
-    /// General MIDI soundfont for `gm`, `drums` and instruments without SSO.
+    /// SoundFont 2 file to play with instead of the built-in GeneralUser GS.
     #[arg(long, value_name = "FILE")]
     pub sf2: Option<PathBuf>,
     /// Sample rate in Hz.
-    #[arg(long, value_name = "HZ", default_value_t = 48000)]
+    #[arg(long, value_name = "HZ", default_value_t = 48000,
+          value_parser = clap::value_parser!(u32).range(16000..=192000))]
     pub rate: u32,
 }
 
@@ -141,8 +140,8 @@ pub fn run(cli: Cli) -> u8 {
     let result = match cli.command {
         Command::Check { files } => check(&files),
         Command::Fmt { check, files } => fmt(&files, check),
-        Command::Build { input, output, format, midi, ly, audio: _ } => build(&input, &output, format, &midi, &ly),
-        Command::Play { .. } => Err(Failure::Usage("live playback is not implemented yet (phase 3)".into())),
+        Command::Build { input, output, format, midi, ly, audio } => build(&input, &output, format, &midi, &ly, &audio),
+        Command::Play { input, from, audio } => play(&input, from.as_deref(), &audio),
     };
     match result {
         Ok(code) => code,
@@ -293,6 +292,7 @@ fn build(
     format: Option<Format>,
     midi_args: &MidiArgs,
     ly_args: &LyArgs,
+    audio_args: &AudioArgs,
 ) -> Result<u8, Failure> {
     let format = match format.or_else(|| Format::from_path(output)) {
         Some(f) => f,
@@ -310,10 +310,7 @@ fn build(
         Format::Pdf => Some(LyFormat::Pdf),
         Format::Svg => Some(LyFormat::Svg),
         Format::Png => Some(LyFormat::Png),
-        Format::Wav => {
-            return Err(Failure::Usage("audio output is not implemented yet (phase 3)".into()));
-        }
-        Format::Sir | Format::Mid | Format::Ly => None,
+        Format::Sir | Format::Mid | Format::Ly | Format::Wav => None,
     };
     if engraved.is_some() && is_stdio(output) {
         return Err(Failure::Usage("PDF, SVG and PNG cannot be written to stdout".into()));
@@ -349,10 +346,70 @@ fn build(
                 Err(e) => Err(Failure::Usage(e.to_string())),
             };
         }
-        Format::Wav => unreachable!("rejected above"),
+        Format::Wav => {
+            let pcm = render(input, &score, audio_args)?;
+            audio::wav(&pcm).map_err(|e| Failure::Usage(e.to_string()))?
+        }
     };
     write_output(output, &bytes)?;
     Ok(SUCCESS)
+}
+
+/// Render with the built-in or `--sf2` SoundFont; warnings go to stderr.
+fn render(input: &Path, score: &Score, args: &AudioArgs) -> Result<Pcm, Failure> {
+    let custom;
+    let bytes: &[u8] = match &args.sf2 {
+        Some(path) => {
+            custom = std::fs::read(path).map_err(|e| io_failure(path, e))?;
+            &custom
+        }
+        None => audio::GENERAL_USER_GS,
+    };
+    let font = audio::load_soundfont(bytes).map_err(|e| match &args.sf2 {
+        Some(path) => Failure::Usage(format!("{}: {e}", path.display())),
+        None => Failure::Usage(e.to_string()),
+    })?;
+    let rendered = audio::render(score, &font, args.rate).map_err(|e| match e {
+        TargetError::Audio(_) => Failure::Usage(e.to_string()),
+        e => target_failure(input, e),
+    })?;
+    for w in &rendered.warnings {
+        eprintln!("{}: warning: {w}", display_name(input));
+    }
+    Ok(rendered.pcm)
+}
+
+fn play(input: &Path, from: Option<&str>, args: &AudioArgs) -> Result<u8, Failure> {
+    let from = from.map(parse_time).transpose()?;
+    let score = load(input)?;
+    if let Some(t) = from
+        && t > score.end()
+    {
+        return Err(Failure::Usage(format!(
+            "--from @{} is after the end of the piece (@{})",
+            print::fmt_time(t),
+            print::fmt_time(score.end())
+        )));
+    }
+    let pcm = render(input, &score, args)?;
+    let start = from.map_or(0, |t| pcm.frame(crate::targets::perform::seconds(&score, t)));
+    // Hidden switch for tests: play on miniaudio's silent null device.
+    let device = if std::env::var_os("CALLIOPE_NULL_AUDIO").is_some() { Device::Null } else { Device::Default };
+    audio::play(&pcm, start, device).map_err(|e| Failure::Usage(e.to_string()))?;
+    Ok(SUCCESS)
+}
+
+/// `--from` value: `@3/2`, `3/2` or `2` (whole notes).
+fn parse_time(s: &str) -> Result<crate::scoreir::Time, Failure> {
+    let bad = || Failure::Usage(format!("--from: `{s}` is not a time like @3/2 or 2"));
+    let t = s.strip_prefix('@').unwrap_or(s);
+    let (n, d) = t.split_once('/').unwrap_or((t, "1"));
+    let n: u64 = n.parse().map_err(|_| bad())?;
+    let d: u64 = d.parse().map_err(|_| bad())?;
+    if d == 0 {
+        return Err(bad());
+    }
+    Ok(crate::scoreir::Time::new(n, d))
 }
 
 fn target_failure(input: &Path, e: TargetError) -> Failure {

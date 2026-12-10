@@ -6,8 +6,17 @@ edition = "2024"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 num-rational = { version = "0.4", default-features = false, features = ["std"] }
+rustysynth = "1.3"
 
 # Time is unsigned: a subtraction that would go negative must panic, not wrap.
 # Rust only checks integer overflow in debug builds by default.
 [profile.release]
 overflow-checks = true
+
+# The synth renders every sample; unoptimized it is ~30x slower, which makes
+# debug builds and tests crawl.
+[profile.dev.package.rustysynth]
+opt-level = 3
+
+[build-dependencies]
+cc = "1"
