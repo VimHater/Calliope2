@@ -16,7 +16,7 @@
 #define MA_NO_NODE_GRAPH
 #define MA_NO_ENGINE
 #define MINIAUDIO_IMPLEMENTATION
-#include "../third_party/miniaudio/miniaudio.h"
+#include "miniaudio.h" /* on the include path, see build.rs */
 
 #include <stdint.h>
 #include <string.h>

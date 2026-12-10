@@ -1,11 +1,28 @@
-//! Compiles `native/play.c` (miniaudio playback shim) into the crate.
+//! Native code and embedded data. Every path is resolved here, from the
+//! package root, and handed to the compilers; source files name only the
+//! file they need:
+//!
+//! - C: `third_party/miniaudio/` goes on the include path, so
+//!   `native/play.c` does `#include "miniaudio.h"`.
+//! - Rust: `CALLIOPE_DEFAULT_SF2` holds the absolute path of the built-in
+//!   SoundFont, for `include_bytes!(env!("CALLIOPE_DEFAULT_SF2"))`.
+
+use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-changed=native/play.c");
-    println!("cargo:rerun-if-changed=third_party/miniaudio/miniaudio.h");
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
+    let shim = root.join("native").join("play.c");
+    let miniaudio = root.join("third_party").join("miniaudio");
+    let sf2 = root.join("third_party").join("soundfonts").join("GeneralUser-GS.sf2");
+
+    for path in [&shim, &miniaudio.join("miniaudio.h"), &sf2] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    println!("cargo:rustc-env=CALLIOPE_DEFAULT_SF2={}", sf2.display());
 
     cc::Build::new()
-        .file("native/play.c")
+        .file(&shim)
+        .include(&miniaudio)
         // miniaudio is third-party code; its warnings are not ours to fix.
         .warnings(false)
         // Debug builds of the shim still play smoothly; keep it optimized.

@@ -480,9 +480,13 @@ a thread into a growing buffer and let the callback follow it.
 
 ### 6.5 Native build (`build.rs`)
 
-`cc` compiles `native/play.c` (which includes `third_party/miniaudio/miniaudio.h`
-with `MINIAUDIO_IMPLEMENTATION`) at `-O2` even in debug builds, with warnings
-off for the vendored code. Links `pthread`, `m`, `dl` on Linux and the BSDs, and
+Source files use no relative paths: `build.rs` resolves every path from
+`CARGO_MANIFEST_DIR` and hands it to the compilers. `cc` compiles
+`native/play.c` with `third_party/miniaudio/` on the include path, so the shim
+does `#include "miniaudio.h"` (with `MINIAUDIO_IMPLEMENTATION`); it builds at
+`-O2` even in debug builds, with warnings off for the vendored code. For Rust,
+`build.rs` sets `CALLIOPE_DEFAULT_SF2` to the SoundFont's absolute path, read
+by `include_bytes!(env!("CALLIOPE_DEFAULT_SF2"))`. Links `pthread`, `m`, `dl` on Linux and the BSDs, and
 the CoreFoundation, CoreAudio and AudioToolbox frameworks on macOS; Windows
 needs nothing extra. Debug builds compile rustysynth at `opt-level = 3`
 (`[profile.dev.package.rustysynth]`), otherwise rendering is ~30× slower.

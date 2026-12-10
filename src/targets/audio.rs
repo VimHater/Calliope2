@@ -25,8 +25,9 @@ use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::sync::Arc;
 
 /// The built-in General MIDI SoundFont: GeneralUser GS v2.0.3
-/// (`third_party/soundfonts/`, see its license file there).
-pub static GENERAL_USER_GS: &[u8] = include_bytes!("../../third_party/soundfonts/GeneralUser-GS.sf2");
+/// (`third_party/soundfonts/`, see its license file there). `build.rs`
+/// sets `CALLIOPE_DEFAULT_SF2` to its absolute path.
+pub static GENERAL_USER_GS: &[u8] = include_bytes!(env!("CALLIOPE_DEFAULT_SF2"));
 
 /// Synth block length in frames: the timing resolution of events.
 pub const BLOCK: usize = 32;
