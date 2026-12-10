@@ -5,9 +5,11 @@
 //!
 //! 1. **Cut at barlines.** A sound crossing a barline is split and tied.
 //! 2. **Tuplets.** An event whose offset or duration is not dyadic (`1/12`)
-//!    goes into a `\tuplet q/p` bracket. The bracket spans one beat, else two
-//!    beats, else the bar: the first that no event crosses and whose events
-//!    share one odd factor `q`.
+//!    goes into a `\tuplet q/p` bracket. The bracket runs from the beat at or
+//!    before the event to the beat at or after it, widened beat by beat
+//!    (latest start first, then earliest end) until no event crosses its
+//!    edges and its events share one odd factor `q`. The bar end counts as a
+//!    beat.
 //! 3. **Symbols.** Largest symbol with up to two dots that fits. Outside
 //!    tuplets, an event that starts off the beat is split at the next beat.
 //!
@@ -183,20 +185,33 @@ fn find_spans(bar: &Bar, segs: &[Seg]) -> Result<Vec<Span>, RhythmError> {
         if is_dyadic(off) && is_dyadic(seg.dur) {
             continue;
         }
-        let k = (off / beat).floor();
-        let one = (k * beat, (k + Time::from_integer(1)) * beat);
-        let pair_start = if k.to_integer().is_multiple_of(2) { k } else { k - Time::from_integer(1) };
-        let two = (pair_start * beat, (pair_start + Time::from_integer(2)) * beat);
-        let whole = (Time::default(), bar.len);
-
+        // Smallest beat-aligned bracket around this segment: start at the
+        // beat at or before it (moving earlier if something crosses), end at
+        // the beat at or after it (moving later likewise), bar end last.
         let floor = spans.last().map_or(Time::default(), |s| s.end - bar.start);
-        let span = [one, two, whole].into_iter().find_map(|(s, e)| {
-            let (s, e) = (s, e.min(bar.len));
-            if s < floor {
-                return None;
-            }
-            try_span(segs, bar.start + s, bar.start + e)
-        });
+        let first_beat = (off / beat).floor();
+        let first_end = ((seg.end() - bar.start) / beat).ceil();
+        let starts = (0..=first_beat.to_integer())
+            .rev()
+            .map(|k| Time::from_integer(k) * beat)
+            .filter(|&s| s >= floor);
+        let span = starts
+            .flat_map(|s| {
+                // Beats from `first_end` on, then the bar end (once).
+                let mut ends = Vec::new();
+                let mut k = first_end.to_integer();
+                loop {
+                    let e = Time::from_integer(k) * beat;
+                    if e >= bar.len {
+                        ends.push(bar.len);
+                        break;
+                    }
+                    ends.push(e);
+                    k += 1;
+                }
+                ends.into_iter().map(move |e| (s, e))
+            })
+            .find_map(|(s, e)| try_span(segs, bar.start + s, bar.start + e));
         match span {
             Some(span) => spans.push(span),
             None => {
@@ -416,6 +431,30 @@ mod tests {
         assert_eq!(
             run((4, 4), 1, &[(t(1, 6), true), (t(1, 6), true), (t(1, 6), true), (t(1, 2), false)]),
             "\\tuplet 3/2 { n0:4 n1:4 n2:4 } r2"
+        );
+    }
+
+    #[test]
+    fn tuplet_bracket_covers_only_the_tuplet() {
+        // Quarter-note triplet on beats 2-3, plain quarters around it.
+        let q = (t(1, 4), true);
+        let tq = (t(1, 6), true);
+        assert_eq!(run((4, 4), 1, &[q, tq, tq, tq, q]), "n0:4 \\tuplet 3/2 { n1:4 n2:4 n3:4 } n4:4");
+        // Eighth triplet on beat 3.
+        let te = (t(1, 12), true);
+        assert_eq!(
+            run((4, 4), 1, &[(t(1, 2), true), te, te, te, (t(1, 4), false)]),
+            "n0:2 \\tuplet 3/2 { n1:8 n2:8 n3:8 } r4"
+        );
+        // Two triplets in one bar, two brackets.
+        assert_eq!(
+            run((4, 4), 1, &[te, te, te, (t(1, 2), false), te, te, te]),
+            "\\tuplet 3/2 { n0:8 n1:8 n2:8 } r2 \\tuplet 3/2 { n3:8 n4:8 n5:8 }"
+        );
+        // 3/4: half-note triplet in beats 2-3 is not forced to start on beat 1.
+        assert_eq!(
+            run((3, 4), 1, &[q, (t(1, 6), true), (t(1, 6), true), (t(1, 6), true)]),
+            "n0:4 \\tuplet 3/2 { n1:4 n2:4 n3:4 }"
         );
     }
 

@@ -276,12 +276,12 @@ A duration whose denominator has an odd factor `q > 1` (`1/12 = 1/(4·3)`: `q = 
 tuplet bracket `\tuplet q/p { … }`, `p` = largest power of two `< q`, and their
 durations are scaled by `q/p` so they become plain values.
 
-**Finding the bracket span.** Try candidate spans in order and take the first that
-works:
-
-1. one beat,
-2. two beats (starting on an odd beat: beats 1–2, 3–4, …),
-3. the whole bar.
+**Finding the bracket span.** Start with the smallest beat-aligned span around
+the event: from the beat at or before its start to the beat at or after its end.
+If that does not work, move the end one beat later, up to the bar end; then move
+the start one beat earlier and try the ends again. Take the first span that
+works, so the bracket covers only the tuplet and plain notes around it stay
+outside.
 
 A span *works* when no event crosses its start or end, and after scaling by `q/p`
 every event inside is a sum of powers of two. All events in the span go inside the
@@ -295,9 +295,11 @@ span:   beat 1 works; q = 3, p = 2; 1/12 · 3/2 = 1/8
 print:  \tuplet 3/2 { e''8 fis'' g'' }
 ```
 
-Half-note triplets in `4/4` (three notes of `1/6`) fail at span 1, because the
-middle note `@1/6 → @1/3` crosses the beat-2 boundary `@1/4`. Span 2 (beats 1–2,
-`@0 → @1/2`) works: `1/6 · 3/2 = 1/4`, so `\tuplet 3/2 { c'4 d' e' }`.
+Half-note triplets in `4/4` (three notes of `1/6`) on beat 1: the first note
+gives the span `@0 → @1/4`, which the second note `@1/6 → @1/3` crosses. Moving
+the end to `@1/2` works: `1/6 · 3/2 = 1/4`, so `\tuplet 3/2 { c'4 d' e' }`. The
+same triplet on beats 2–3 after a quarter gets the span `@1/4 → @3/4`, so the
+quarter stays outside: `c'4 \tuplet 3/2 { d'4 e' f' } g'4`.
 
 Quintuplets work the same way: five notes of `1/20` in one beat → `q = 5`, `p = 4`,
 `1/20 · 5/4 = 1/16` → `\tuplet 5/4 { …16 }`.
