@@ -360,7 +360,10 @@ functions over `(onset, duration)` lists, unit-tested without LilyPond installed
 
 - `perform::levels(v)`: an isolated level → mark by table (`≤ 31 pp`, `≤ 47 p`,
   `≤ 63 mp`, `≤ 79 mf`, `≤ 95 f`, `> 95 ff`); a run of ≥ 3 strictly rising
-  (falling) levels → `\<` (`\>`) from its first to its last step, mark at the end.
+  (falling) levels, each at most one bar after the previous, → `\<` (`\>`)
+  from its first to its last step, mark at the end. The one-bar limit keeps a
+  level held for several bars out of the hairpin: 60 at bar 1 then 70, 85, 100
+  at bars 5–7 prints `mp`, then `mf \<` from bar 5 to `ff`.
 - `perform::pedal_spans(part)` → `\sustainOn` / `\sustainOff`, printed once per
   part, on the first voice of its lowest staff.
 

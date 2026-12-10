@@ -281,7 +281,7 @@ fn voice_body(
     let mut marks: Vec<(Time, String)> = Vec::new();
     let has_dyn = score.lines.iter().any(|l| matches!(l, Line::Dyn { voice, .. } if *voice == v));
     if has_dyn {
-        marks.extend(dynamics::level_marks(&perform::levels(score, v)));
+        marks.extend(dynamics::level_marks(&perform::levels(score, v), bars));
     }
     if let Some(p) = pedal {
         marks.extend(dynamics::pedal_marks(&pedal_spans(score, p)));
