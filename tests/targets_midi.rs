@@ -35,7 +35,7 @@ fn midi(src: &str) -> Vec<u8> {
 #[test]
 fn golden_two_notes() {
     let bytes = midi(
-        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key G major\n@0 1/4 1 C4\n@1/4 1/4 1 D4 vel=100\n",
+        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key G major\n@0 part 1 \"Piano\"\n@0 voice 1 1\n@0 1/4 1 C4\n@1/4 1/4 1 D4 vel=100\n",
     );
     #[rustfmt::skip]
     let expected: Vec<u8> = [
@@ -62,7 +62,8 @@ fn golden_two_notes() {
 fn golden_drums_pedal_dyn() {
     let bytes = midi(concat!(
         "@0 tempo 3/8 = 40\n@0 meter 6/8\n@0 key D minor\n",
-        "@0 instr 1 gm 40\n@0 instr 2 drums\n@0 staff 2 \"kit\"\n",
+        "@0 part 1 \"Lead\"\n@0 part 2 \"kit\"\n@0 voice 1 1\n@0 voice 2 2\n",
+        "@0 instr 1 gm 40\n@0 instr 2 drums\n",
         "@0 pedal 1 down\n@0 dyn 1 60\n@0 1/8 1 A4\n@0 1/8 2 C2\n@1/8 pedal 1 up\n",
     ));
     #[rustfmt::skip]
@@ -73,8 +74,8 @@ fn golden_drums_pedal_dyn() {
         &[0x00, 0xFF, 0x58, 0x04, 6, 3, 24, 8],
         &[0x00, 0xFF, 0x59, 0x02, 0xFF, 1],                 // D minor: 1 flat
         &[0x00, 0xFF, 0x2F, 0x00],
-        b"MTrk", &[0, 0, 0, 37],
-        &[0x00, 0xFF, 0x03, 5], b"gm 40",
+        b"MTrk", &[0, 0, 0, 36],
+        &[0x00, 0xFF, 0x03, 4], b"Lead",
         &[0x00, 0xC0, 40],
         &[0x00, 0xB0, 64, 127],                             // pedal before level
         &[0x00, 0xB0, 11, 60],
@@ -236,7 +237,11 @@ fn ensemble_example_tempo_change_and_expression() {
 #[test]
 fn errors() {
     let header = "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n";
-    let mut body = String::new();
+    // One part, 16 voices with 16 different levels: 16 channels.
+    let mut body = String::from("@0 part 1 \"P\"\n");
+    for v in 1..=16 {
+        body.push_str(&format!("@0 voice {v} 1\n"));
+    }
     for v in 1..=16 {
         body.push_str(&format!("@0 dyn {v} {v}\n"));
     }

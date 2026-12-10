@@ -59,7 +59,7 @@ fn examples_are_in_canonical_order() {
 #[test]
 fn example_line_counts() {
     // Lines starting with `@` in each file (`grep -c '^@'`).
-    let expected = [12, 13, 33, 16, 22, 16, 19];
+    let expected = [14, 17, 28, 15, 24, 20, 19];
     for (name, n) in VALID.iter().zip(expected) {
         assert_eq!(parse(&example(name)).unwrap().lines.len(), n, "{name}");
     }
@@ -69,7 +69,7 @@ fn example_line_counts() {
 fn invalid_example_still_parses() {
     // Breaks the §4 invariants, but is syntactically fine.
     let (score, lines) = parse_with_lines(&example("90_invalid.sir")).unwrap();
-    assert_eq!(score.lines.len(), 14);
+    assert_eq!(score.lines.len(), 19);
     assert_eq!(lines.len(), score.lines.len());
     assert_eq!(lines[0], 5, "first line is `@0 meter 4/4` on source line 5");
     // `@5/4 0 1 F4`: a zero duration parses.
@@ -94,11 +94,14 @@ fn parse_error_example() {
 const CANONICAL: &str = r#"@0     tempo 1/4 = 120
 @0     meter 6/8
 @0     key Eb major
+@0     part 1 "right; hand"
+@0     part 2 "Strings"
+@0     voice 1 1 "upper"
+@0     voice 12 2
 @0     instr 1 Piano
 @0     instr 2 gm 40
 @0     instr 3 sfz "dir/a \"b\" \\ c.sfz"
 @0     instr 4 drums
-@0     staff 1 "right; hand"
 @0     pedal 1 down
 @0     dyn 1 60
 @0     1/4   1  C4
@@ -127,20 +130,22 @@ fn canonical_text_parses_to_expected_lines() {
             key: Key { tonic: PitchClass::new(Letter::E, -1).unwrap(), mode: Mode::Major }
         }
     );
+    assert_eq!(l[3], Line::Part { at: t(0, 1), part: 1, name: "right; hand".into() });
+    assert_eq!(l[5], Line::Voice { at: t(0, 1), voice: 1, part: 1, staff: Some("upper".into()) });
+    assert_eq!(l[6], Line::Voice { at: t(0, 1), voice: 12, part: 2, staff: None });
     assert_eq!(
-        l[5],
-        Line::Instr { at: t(0, 1), voice: 3, instrument: Instrument::Sfz(r#"dir/a "b" \ c.sfz"#.into()) }
+        l[9],
+        Line::Instr { at: t(0, 1), part: 3, instrument: Instrument::Sfz(r#"dir/a "b" \ c.sfz"#.into()) }
     );
-    assert_eq!(l[6], Line::Instr { at: t(0, 1), voice: 4, instrument: Instrument::Drums });
-    assert_eq!(l[7], Line::Staff { at: t(0, 1), voice: 1, name: "right; hand".into() });
-    assert_eq!(l[8], Line::Pedal { at: t(0, 1), voice: 1, down: true });
-    assert_eq!(l[9], Line::Dyn { at: t(0, 1), voice: 1, level: 60 });
+    assert_eq!(l[10], Line::Instr { at: t(0, 1), part: 4, instrument: Instrument::Drums });
+    assert_eq!(l[11], Line::Pedal { at: t(0, 1), part: 1, down: true });
+    assert_eq!(l[12], Line::Dyn { at: t(0, 1), voice: 1, level: 60 });
     assert_eq!(
-        l[11],
+        l[14],
         Line::Note(Note { at: t(1, 12), dur: t(1, 12), voice: 1, pitch: pitch(Letter::F, 1, 5), vel: 96 })
     );
     assert_eq!(
-        l[12],
+        l[15],
         Line::Note(Note { at: t(3, 2), dur: t(1, 1), voice: 12, pitch: pitch(Letter::B, -2, -1), vel: 80 })
     );
 }
@@ -154,9 +159,9 @@ fn non_canonical_input_prints_canonically() {
 #[test]
 fn newline_in_string_round_trips() {
     let mut score = Score::new();
-    score.push(Line::Staff { at: t(0, 1), voice: 1, name: "two\nlines".into() });
+    score.push(Line::Part { at: t(0, 1), part: 1, name: "two\nlines".into() });
     let text = print(&score);
-    assert_eq!(text, "@0     staff 1 \"two\\nlines\"\n");
+    assert_eq!(text, "@0     part 1 \"two\\nlines\"\n");
     assert_eq!(parse(&text).unwrap(), score);
 }
 
@@ -197,10 +202,19 @@ fn errors() {
     );
     assert_eq!(error("@0 1/4 1 C4 art=staccato", 13), UnknownAttribute("art".into()));
     assert_eq!(error("@0 1/4 1 C4 extra", 13), TrailingInput("extra".into()));
-    assert_eq!(error("@0 staff 1 \"open", 12), UnterminatedString);
+    assert_eq!(error("@0 part 1 \"open", 11), UnterminatedString);
     assert_eq!(
-        error("@0 staff 1 name", 12),
-        Expected { expected: "a quoted staff name", found: "name".into() }
+        error("@0 part 1 name", 11),
+        Expected { expected: "a quoted part name", found: "name".into() }
+    );
+    assert_eq!(
+        error("@0 voice 1", 11),
+        Expected { expected: "a part number", found: String::new() }
+    );
+    assert_eq!(error("@0 voice 1 2 upper", 14), TrailingInput("upper".into()));
+    assert_eq!(
+        error("@0 instr 0 Piano", 10),
+        NumberOutOfRange { what: "part number", value: "0".into() }
     );
     assert_eq!(
         error("@0 pedal 1", 11),

@@ -8,17 +8,17 @@
 ;   voice 1 = melody E F G A   (keeps rightHand's voice)
 ;   voice 2 = left hand C      (second top-level branch)
 ;   voice 3 = held C C         (split out of rightHand)
-; Voices 1 and 3 share the "rightHand" staff -> two staves, not three.
+; Voices 1 and 3 share the "rightHand" staff -> two staves, not three; all
+; three voices are one part, printed as a grand staff.
 
 @0     tempo 1/4 = 80
 @0     meter 4/4
 @0     key C major
+@0     part 1 "Piano"
+@0     voice 1 1 "rightHand"
+@0     voice 2 1 "leftHand"
+@0     voice 3 1 "rightHand"
 @0     instr 1 Piano
-@0     instr 2 Piano
-@0     instr 3 Piano
-@0     staff 1 "rightHand"
-@0     staff 2 "leftHand"
-@0     staff 3 "rightHand"
 
 @0     1/4  1  E4
 @0     1    2  C3

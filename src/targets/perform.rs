@@ -14,7 +14,7 @@
 
 use super::TargetError;
 use super::instruments;
-use crate::scoreir::{DEFAULT_DYN, Instrument, Line, Score, Time, Voice, validate};
+use crate::scoreir::{DEFAULT_DYN, Instrument, Line, Part, Score, Time, Voice, validate};
 use num_rational::Ratio;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,16 +80,16 @@ pub struct PedalSpan {
     pub up: Time,
 }
 
-/// Pedal spans of voice `v` in time order. A re-pedal ends one span and
+/// Pedal spans of part `p` in time order. A re-pedal ends one span and
 /// starts the next at the same instant; a pedal still down at the end is
 /// released at [`Score::end`] (or where it went down, if that is later:
 /// such a span is empty and omitted).
-pub fn pedal_spans(score: &Score, v: Voice) -> Vec<PedalSpan> {
+pub fn pedal_spans(score: &Score, p: Part) -> Vec<PedalSpan> {
     let mut spans = Vec::new();
     let mut open: Option<Time> = None;
     for line in &score.lines {
-        if let Line::Pedal { at, voice, down } = *line
-            && voice == v
+        if let Line::Pedal { at, part, down } = *line
+            && part == p
         {
             if let Some(d) = open.take() {
                 spans.push(PedalSpan { down: d, up: at });
@@ -164,11 +164,11 @@ pub fn levels(score: &Score, v: Voice) -> StepFn<u8> {
     StepFn::normalized(DEFAULT_DYN, changes)
 }
 
-/// Instrument of voice `v` over time; [`instruments::DEFAULT`] before its
+/// Instrument of part `p` over time; [`instruments::DEFAULT`] before its
 /// first `instr` line. Normalized like [`levels`].
-pub fn instruments(score: &Score, v: Voice) -> StepFn<Instrument> {
+pub fn instruments(score: &Score, p: Part) -> StepFn<Instrument> {
     let changes = score.lines.iter().filter_map(|l| match l {
-        Line::Instr { at, voice, instrument } if *voice == v => Some((*at, instrument.clone())),
+        Line::Instr { at, part, instrument } if *part == p => Some((*at, instrument.clone())),
         _ => None,
     });
     StepFn::normalized(Instrument::Named(instruments::DEFAULT.to_string()), changes)
@@ -181,26 +181,28 @@ pub fn instruments(score: &Score, v: Voice) -> StepFn<Instrument> {
 /// The score as events per instrument group, in score time.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Performance {
-    /// Ordered by lowest voice. One MIDI channel / synth each.
+    /// Ordered by part, then lowest voice. One MIDI channel / synth each.
     pub groups: Vec<Group>,
     /// Sorted by `(at, kind order, group, key)`; see [`PerfKind`].
     pub events: Vec<PerfEvent>,
 }
 
-/// Voices that sound through one channel: same instrument over time and same
-/// `dyn` levels over time (so the group's expression is the voices').
+/// Voices that sound through one channel: voices of one part with the same
+/// `dyn` levels over time. A part is one group unless its voices' levels
+/// differ (expression is per channel); its instrument and pedal go to each
+/// of its groups.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
+    pub part: Part,
+    /// The part's name.
+    pub name: String,
     /// Ascending.
     pub voices: Vec<Voice>,
-    /// Instrument changes; `initial` holds from `@0`.
+    /// The part's instrument changes; `initial` holds from `@0`.
     pub instruments: StepFn<Instrument>,
     pub levels: StepFn<u8>,
     /// Every instrument is `drums`.
     pub drums: bool,
-    /// Staff name shared by all voices, else the first instrument's text
-    /// (`Piano`, `gm 40`, `drums`, `sfz "…"`).
-    pub name: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -234,7 +236,7 @@ pub enum PerfKind {
 /// | two voices of a group overlap on one key | one sounding note per key: an onset while it sounds re-strikes (off + on); the off comes when the last holder ends |
 /// | `vel=0` | dropped |
 /// | pitch outside MIDI `0..=127` | [`TargetError::PitchOutOfRange`] |
-/// | pedals of a group's voices | pedal is down while any voice's is; a re-pedal in any voice is up + down |
+/// | re-pedal (`down` while down) | pedal up then down at the same time |
 pub fn perform(score: &Score) -> Result<Performance, TargetError> {
     let violations = validate(score);
     if !violations.is_empty() {
@@ -258,7 +260,7 @@ pub fn perform(score: &Score) -> Result<Performance, TargetError> {
             push(&mut events, at, PerfKind::Level { level });
         }
 
-        for (at, kind) in group_pedal(score, &group.voices) {
+        for (at, kind) in pedal_events(&pedal_spans(score, group.part)) {
             push(&mut events, at, kind);
         }
         for (at, kind) in group_notes(score, &group.voices)? {
@@ -270,49 +272,51 @@ pub fn perform(score: &Score) -> Result<Performance, TargetError> {
 }
 
 fn group_voices(score: &Score) -> Result<Vec<Group>, TargetError> {
-    let voices: BTreeSet<Voice> = score.lines.iter().filter_map(Line::voice).collect();
-    let staff: BTreeMap<Voice, &str> = score
-        .lines
-        .iter()
-        .filter_map(|l| match l {
-            Line::Staff { voice, name, .. } => Some((*voice, name.as_str())),
-            _ => None,
-        })
-        .collect();
-
-    let mut groups: Vec<Group> = Vec::new();
-    for v in voices {
-        let inst = instruments(score, v);
-        for i in inst.values() {
-            instruments::gm_program(i)?;
-        }
-        let drums = inst.values().all(|i| *i == Instrument::Drums);
-        if !drums && inst.values().any(|i| *i == Instrument::Drums) {
-            return Err(TargetError::MixedDrums { voice: v });
-        }
-        let lv = levels(score, v);
-
-        match groups
-            .iter_mut()
-            .find(|g| g.instruments == inst && g.levels == lv)
-        {
-            Some(g) => g.voices.push(v),
-            None => groups.push(Group {
-                voices: vec![v],
-                instruments: inst,
-                levels: lv,
-                drums,
-                name: String::new(),
-            }),
+    let mut names: BTreeMap<Part, &str> = BTreeMap::new();
+    let mut members: BTreeMap<Part, Vec<Voice>> = BTreeMap::new();
+    let mut declared: BTreeSet<Voice> = BTreeSet::new();
+    for line in &score.lines {
+        match line {
+            Line::Part { part, name, .. } => {
+                names.entry(*part).or_insert(name);
+            }
+            Line::Voice { voice, part, .. } if declared.insert(*voice) => {
+                members.entry(*part).or_default().push(*voice);
+            }
+            _ => {}
         }
     }
 
-    for g in &mut groups {
-        let names: BTreeSet<Option<&str>> = g.voices.iter().map(|v| staff.get(v).copied()).collect();
-        g.name = match names.into_iter().collect::<Vec<_>>()[..] {
-            [Some(name)] => name.to_string(),
-            _ => g.instruments.initial.to_string(),
-        };
+    // Check every declared part's instruments, even a part with no voices.
+    for &part in names.keys() {
+        for i in instruments(score, part).values() {
+            instruments::gm_program(i)?;
+        }
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for (part, mut voices) in members {
+        voices.sort_unstable();
+        let inst = instruments(score, part);
+        let drums = inst.values().all(|i| *i == Instrument::Drums);
+        if !drums && inst.values().any(|i| *i == Instrument::Drums) {
+            return Err(TargetError::MixedDrums { part });
+        }
+        let first = groups.len();
+        for v in voices {
+            let lv = levels(score, v);
+            match groups[first..].iter_mut().find(|g| g.levels == lv) {
+                Some(g) => g.voices.push(v),
+                None => groups.push(Group {
+                    part,
+                    name: names.get(&part).copied().unwrap_or_default().to_string(),
+                    voices: vec![v],
+                    instruments: inst.clone(),
+                    levels: lv,
+                    drums,
+                }),
+            }
+        }
     }
     Ok(groups)
 }
@@ -354,24 +358,11 @@ fn group_notes(score: &Score, voices: &[Voice]) -> Result<Vec<(Time, PerfKind)>,
     Ok(out)
 }
 
-/// Pedal events for the voices of one group: down while any voice's pedal
-/// is down; where one span ends and another starts, a re-pedal.
-fn group_pedal(score: &Score, voices: &[Voice]) -> Vec<(Time, PerfKind)> {
-    let spans: Vec<PedalSpan> = voices.iter().flat_map(|&v| pedal_spans(score, v)).collect();
-    let times: BTreeSet<Time> = spans.iter().flat_map(|s| [s.down, s.up]).collect();
-
-    let mut out = Vec::new();
-    for t in times {
-        let before = spans.iter().any(|s| s.down < t && t <= s.up);
-        let after = spans.iter().any(|s| s.down <= t && t < s.up);
-        let ends = spans.iter().any(|s| s.up == t);
-        let starts = spans.iter().any(|s| s.down == t);
-        if before && !after || before && after && ends && starts {
-            out.push((t, PerfKind::Pedal { down: false }));
-        }
-        if after && (!before || ends && starts) {
-            out.push((t, PerfKind::Pedal { down: true }));
-        }
-    }
-    out
+/// `Pedal` events for a part's spans; a re-pedal (one span ending where the
+/// next starts) is up then down.
+fn pedal_events(spans: &[PedalSpan]) -> Vec<(Time, PerfKind)> {
+    spans
+        .iter()
+        .flat_map(|s| [(s.down, PerfKind::Pedal { down: true }), (s.up, PerfKind::Pedal { down: false })])
+        .collect()
 }

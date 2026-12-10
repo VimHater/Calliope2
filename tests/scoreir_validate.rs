@@ -10,8 +10,12 @@ fn example(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Minimal valid header, prepended to snippets.
-const HEADER: &str = "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n";
+/// Minimal valid header, prepended to snippets: parts 1 and 2, voice 1 in
+/// part 1, voice 2 in part 2.
+const HEADER: &str = concat!(
+    "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n",
+    "@0 part 1 \"P\"\n@0 part 2 \"Q\"\n@0 voice 1 1\n@0 voice 2 2\n",
+);
 
 fn check(body: &str) -> Vec<Violation> {
     validate(&parse(&format!("{HEADER}{body}")).unwrap())
@@ -76,8 +80,10 @@ fn invalid_example_messages() {
         "[3] F4 in voice 1 at @5/4 has zero duration",
         "[6] velocity 200 at @3/2 is above 127",
         "[5] chord at @3/2 in voice 1 has G4 twice",
-        "[4] `staff` only allowed at @0, found at @7/4",
-        "[7] pedal released in voice 1 at @0 while not down",
+        "[4] `voice` only allowed at @0, found at @7/4",
+        "[7] pedal released in part 1 at @0 while not down",
+        "[8] part name \"Piano\" is already used by part 1",
+        "[8] voice 3 is not declared (no `voice` line)",
         "[6] dyn level 200 at @0 is above 127",
     ] {
         assert!(messages.iter().any(|x| x == m), "missing {m:?} in {messages:#?}");
@@ -112,7 +118,11 @@ fn rule_4_missing_and_duplicate_controls() {
     assert_eq!(rules("@0 instr 1 Piano\n@0 instr 2 Violin\n"), Vec::<u8>::new());
     assert_eq!(rules("@0 instr 1 Piano\n@0 instr 1 Violin\n"), [4]);
     assert_eq!(rules("@0 dyn 1 60\n@1 dyn 1 70\n"), Vec::<u8>::new());
-    assert_eq!(rules("@1 staff 1 \"x\"\n"), [4]);
+    assert_eq!(rules("@1 voice 1 1 \"x\"\n"), [4]);
+    assert_eq!(rules("@1 part 1 \"x\"\n"), [4]);
+    // the owner is the part for instr/pedal, the voice for dyn
+    assert_eq!(rules("@0 pedal 1 down\n@0 pedal 2 down\n"), Vec::<u8>::new());
+    assert_eq!(check("@0 instr 1 Piano\n@0 instr 1 Harp\n")[0].message, "second `instr` for part 1 at @0");
 }
 
 #[test]
@@ -151,13 +161,30 @@ fn rule_7_pedal() {
     );
     assert_eq!(rules("@0 pedal 1 up\n"), [7]);
     assert_eq!(rules("@0 pedal 1 down\n@1/2 pedal 1 up\n@1 pedal 1 up\n"), [7]);
-    // pedal state is per voice
+    // pedal state is per part
     assert_eq!(rules("@0 pedal 1 down\n@1 pedal 2 up\n"), [7]);
+}
+
+#[test]
+fn rule_8_declarations() {
+    // Undeclared voice: reported once, at its first line.
+    let v = check("@0 dyn 3 50\n@0 1/4 3 C4\n@1/4 1/4 3 D4\n");
+    let m: Vec<(Option<usize>, &str)> = v.iter().map(|x| (x.index, x.message.as_str())).collect();
+    assert_eq!(m, [(Some(7), "voice 3 is not declared (no `voice` line)")]);
+    // Undeclared part, from a voice, instr or pedal line.
+    assert_eq!(rules("@0 voice 3 9\n"), [8]);
+    assert_eq!(rules("@0 instr 9 Piano\n"), [8]);
+    assert_eq!(rules("@0 pedal 9 down\n"), [8]);
+    // Part names are distinct; a part without voices is fine.
+    assert_eq!(rules("@0 part 3 \"P\"\n"), [2, 8]);
+    assert_eq!(rules("@0 part 3 \"R\"\n"), [2]);
+    let ok = "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n@0 part 1 \"P\"\n@0 part 3 \"R\"\n@0 voice 1 1\n";
+    assert!(validate(&parse(ok).unwrap()).is_empty());
 }
 
 #[test]
 fn violations_are_ordered_by_line() {
     let v = check("@1/2 1/4 1 E4 vel=200\n@0 1/4 1 C4\n");
     let order: Vec<(Option<usize>, Rule)> = v.iter().map(|x| (x.index, x.rule)).collect();
-    assert_eq!(order, [(Some(3), Rule::Levels), (Some(4), Rule::Sorted)]);
+    assert_eq!(order, [(Some(7), Rule::Levels), (Some(8), Rule::Sorted)]);
 }

@@ -6,11 +6,12 @@
 //! printed and drawn ones.
 
 pub mod instruments;
+pub mod lilypond;
 pub mod midi;
 pub mod notation;
 pub mod perform;
 
-use crate::scoreir::{Pitch, Time, Violation, Voice};
+use crate::scoreir::{Part, Pitch, Time, Violation, Voice};
 use crate::scoreir::print::fmt_time;
 use std::fmt;
 
@@ -23,12 +24,20 @@ pub enum TargetError {
     UnknownInstrument(String),
     /// `pitch.midi()` outside `0..=127`.
     PitchOutOfRange { at: Time, voice: Voice, pitch: Pitch },
-    /// A voice is `drums` at one time and a pitched instrument at another.
-    MixedDrums { voice: Voice },
+    /// A part is `drums` at one time and a pitched instrument at another.
+    MixedDrums { part: Part },
     /// More melodic groups than the 15 non-drum MIDI channels.
     TooManyChannels(usize),
     /// A value the Standard MIDI File format cannot hold.
     MidiLimit(String),
+    /// A rhythm or drum key with no LilyPond notation.
+    Unnotatable { at: Time, voice: Voice, reason: String },
+    /// The `lilypond` program is not on `PATH` (nor in `CALLIOPE_LILYPOND`).
+    LilypondNotFound,
+    /// `lilypond` failed.
+    Lilypond { status: Option<i32>, stderr: String },
+    /// Reading or writing a file.
+    Io(String),
 }
 
 impl fmt::Display for TargetError {
@@ -47,13 +56,24 @@ impl fmt::Display for TargetError {
                 "{pitch} in voice {voice} at @{} is outside the MIDI range C-1..G9",
                 fmt_time(*at)
             ),
-            TargetError::MixedDrums { voice } => {
-                write!(f, "voice {voice} switches between drums and a pitched instrument")
+            TargetError::MixedDrums { part } => {
+                write!(f, "part {part} switches between drums and a pitched instrument")
             }
             TargetError::TooManyChannels(n) => {
                 write!(f, "{n} instrument groups need a MIDI channel, at most 15 are available")
             }
             TargetError::MidiLimit(msg) => write!(f, "cannot be written as MIDI: {msg}"),
+            TargetError::Unnotatable { at, voice, reason } => {
+                write!(f, "voice {voice} at @{}: cannot be notated: {reason}", fmt_time(*at))
+            }
+            TargetError::LilypondNotFound => {
+                write!(f, "`lilypond` not found on PATH (or set CALLIOPE_LILYPOND)")
+            }
+            TargetError::Lilypond { status, stderr } => {
+                let code = status.map_or("a signal".to_string(), |c| format!("exit code {c}"));
+                write!(f, "lilypond failed with {code}:\n{}", stderr.trim_end())
+            }
+            TargetError::Io(msg) => f.write_str(msg),
         }
     }
 }

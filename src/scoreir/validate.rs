@@ -9,7 +9,7 @@
 //! the file is unsorted (rule 1).
 
 use super::print::fmt_time;
-use super::{Instrument, Line, LineKind, MAX_LEVEL, Note, Score, Time, Voice};
+use super::{Instrument, Line, LineKind, MAX_LEVEL, Note, Owner, Part, Score, Time, Voice};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -25,15 +25,18 @@ pub enum Rule {
     /// 3. Every note `dur > 0`.
     PositiveDuration = 3,
     /// 4. `tempo`/`meter`/`key` at `@0`; at most one control per slot;
-    ///    `staff` only at `@0`.
+    ///    `part` and `voice` only at `@0`.
     OneControlPerSlot = 4,
     /// 5. Each voice is a sequence of non-overlapping chords with equal
     ///    durations and distinct pitches.
     ChordSequence = 5,
     /// 6. `vel`, `dyn` level and `gm` program in `0..=127`.
     Levels = 6,
-    /// 7. `pedal v up` only while voice `v`'s pedal is down.
+    /// 7. `pedal p up` only while part `p`'s pedal is down.
     PedalState = 7,
+    /// 8. Every voice used is declared by a `voice` line, every part used by
+    ///    a `part` line; part names are distinct.
+    Declared = 8,
 }
 
 impl Rule {
@@ -69,6 +72,7 @@ pub fn validate(score: &Score) -> Vec<Violation> {
     check_chords(score, &mut out);
     check_levels(score, &mut out);
     check_pedals(score, &mut out);
+    check_declared(score, &mut out);
     let mut v = out.0;
     v.sort_by_key(|x| (x.index, x.rule));
     v
@@ -101,15 +105,15 @@ fn describe(line: &Line) -> String {
 }
 
 fn kind_name(kind: LineKind) -> &'static str {
-    match kind {
-        LineKind::Tempo => "tempo",
-        LineKind::Meter => "meter",
-        LineKind::Key => "key",
-        LineKind::Instr => "instr",
-        LineKind::Staff => "staff",
-        LineKind::Pedal => "pedal",
-        LineKind::Dyn => "dyn",
-        LineKind::Note => "note",
+    kind.name()
+}
+
+/// ` for part 2` / ` for voice 3` / empty.
+fn whose(owner: Owner) -> String {
+    match owner {
+        Owner::Global => String::new(),
+        Owner::Part(p) => format!(" for part {p}"),
+        Owner::Voice(v) => format!(" for voice {v}"),
     }
 }
 
@@ -183,25 +187,24 @@ fn check_slots(score: &Score, out: &mut Out) {
         }
     }
 
-    let mut seen: HashSet<(Time, LineKind, Option<Voice>)> = HashSet::new();
+    let mut seen: HashSet<(Time, LineKind, Owner)> = HashSet::new();
     for (i, line) in score.lines.iter().enumerate() {
         let kind = line.kind();
         if kind == LineKind::Note {
             continue;
         }
-        if !seen.insert((line.at(), kind, line.voice())) {
-            let whose = line.voice().map_or(String::new(), |v| format!(" for voice {v}"));
+        if !seen.insert((line.at(), kind, line.owner())) {
             out.push(
                 Rule::OneControlPerSlot,
                 Some(i),
-                format!("second `{}`{whose} at {}", kind_name(kind), at(line.at())),
+                format!("second `{}`{} at {}", kind_name(kind), whose(line.owner()), at(line.at())),
             );
         }
-        if kind == LineKind::Staff && line.at() != Time::default() {
+        if matches!(kind, LineKind::Part | LineKind::Voice) && line.at() != Time::default() {
             out.push(
                 Rule::OneControlPerSlot,
                 Some(i),
-                format!("`staff` only allowed at @0, found at {}", at(line.at())),
+                format!("`{}` only allowed at @0, found at {}", kind_name(kind), at(line.at())),
             );
         }
     }
@@ -298,22 +301,67 @@ fn check_levels(score: &Score, out: &mut Out) {
 // ---- rule 7 ---------------------------------------------------------------
 
 fn check_pedals(score: &Score, out: &mut Out) {
-    let mut down: HashMap<Voice, bool> = HashMap::new();
+    let mut down: HashMap<Part, bool> = HashMap::new();
     for i in by_onset(score) {
-        if let Line::Pedal {
-            at: t,
-            voice,
-            down: press,
-        } = score.lines[i]
-        {
-            let was_down = down.insert(voice, press).unwrap_or(false);
+        if let Line::Pedal { at: t, part, down: press } = score.lines[i] {
+            let was_down = down.insert(part, press).unwrap_or(false);
             if !press && !was_down {
                 out.push(
                     Rule::PedalState,
                     Some(i),
-                    format!("pedal released in voice {voice} at {} while not down", at(t)),
+                    format!("pedal released in part {part} at {} while not down", at(t)),
                 );
             }
+        }
+    }
+}
+
+// ---- rule 8 ---------------------------------------------------------------
+
+fn check_declared(score: &Score, out: &mut Out) {
+    let mut parts: HashMap<Part, &str> = HashMap::new();
+    let mut names: HashMap<&str, Part> = HashMap::new();
+    let mut voices: HashSet<Voice> = HashSet::new();
+    for (i, line) in score.lines.iter().enumerate() {
+        match line {
+            Line::Part { part, name, .. } => {
+                parts.entry(*part).or_insert(name);
+                match names.get(name.as_str()) {
+                    Some(&other) if other != *part => out.push(
+                        Rule::Declared,
+                        Some(i),
+                        format!("part name \"{name}\" is already used by part {other}"),
+                    ),
+                    _ => {
+                        names.insert(name, *part);
+                    }
+                }
+            }
+            Line::Voice { voice, .. } => {
+                voices.insert(*voice);
+            }
+            _ => {}
+        }
+    }
+
+    let mut reported: HashSet<Owner> = HashSet::new();
+    for (i, line) in score.lines.iter().enumerate() {
+        let missing = match line {
+            Line::Voice { part, .. } | Line::Instr { part, .. } | Line::Pedal { part, .. }
+                if !parts.contains_key(part) =>
+            {
+                Some((Owner::Part(*part), format!("part {part} is not declared (no `part` line)")))
+            }
+            Line::Note(Note { voice, .. }) | Line::Dyn { voice, .. } if !voices.contains(voice) => {
+                Some((Owner::Voice(*voice), format!("voice {voice} is not declared (no `voice` line)")))
+            }
+            _ => None,
+        };
+        // One report per missing part / voice, at its first use.
+        if let Some((owner, message)) = missing
+            && reported.insert(owner)
+        {
+            out.push(Rule::Declared, Some(i), message);
         }
     }
 }

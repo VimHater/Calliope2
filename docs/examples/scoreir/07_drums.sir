@@ -1,19 +1,20 @@
 ; 07_drums.sir — percussion. One bar of a basic rock beat.
-; In a `drums` voice the pitch is only a General MIDI drum key:
+; In a `drums` part the pitch is only a General MIDI drum key:
 ;   C2  (36) = bass drum      D2  (38) = snare      F#2 (42) = closed hi-hat
 ;
 ; Two voices because the hi-hat (eighths) and kick/snare (quarters) have
 ; different durations, and a chord needs equal durations (invariant 5).
-; Both share the "drums" staff: hats stems up, kick/snare stems down.
+; One part (one drummer), both voices on the "kit" staff: hats stems up,
+; kick/snare stems down.
 ; MIDI: both on channel 10. `key` is required but ignored on a drum staff.
 
 @0     tempo 1/4 = 110
 @0     meter 4/4
 @0     key C major
+@0     part 1 "Drums"
+@0     voice 1 1 "kit"
+@0     voice 2 1 "kit"
 @0     instr 1 drums
-@0     instr 2 drums
-@0     staff 1 "drums"
-@0     staff 2 "drums"
 
 @0     1/8  1  F#2         ; beat 1: hat + kick
 @0     1/4  2  C2

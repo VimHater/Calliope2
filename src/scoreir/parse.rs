@@ -13,7 +13,7 @@
 use super::{
     DEFAULT_VEL, Instrument, Key, Letter, Line, METER_DENOMINATORS, Mode, Note, Pitch, PitchClass,
     Score, Time, Voice,
-};
+Part, };
 use std::fmt;
 
 /// Position of the first syntax error. `line` and `col` are 1-based; `col`
@@ -75,7 +75,7 @@ impl fmt::Display for ParseErrorKind {
             UnknownControl(s) => write!(
                 f,
                 "unknown control `{s}` (expected a duration or one of \
-                 tempo, meter, key, instr, staff, pedal, dyn)"
+                 tempo, meter, key, part, voice, instr, pedal, dyn)"
             ),
             MeterDenominator(d) => write!(
                 f,
@@ -305,14 +305,23 @@ impl<'a> LineParser<'a> {
                 "tempo" => self.tempo(at)?,
                 "meter" => self.meter(at)?,
                 "key" => self.key(at)?,
-                "instr" => self.instr(at)?,
-                "staff" => Line::Staff {
+                "part" => Line::Part {
                     at,
-                    voice: self.voice()?,
-                    name: self.string("a quoted staff name")?,
+                    part: self.part()?,
+                    name: self.string("a quoted part name")?,
                 },
-                "pedal" => {
+                "voice" => {
                     let voice = self.voice()?;
+                    let part = self.part()?;
+                    let staff = match self.peek() {
+                        Some(t) if t.quoted => Some(self.string("a quoted staff name")?),
+                        _ => None,
+                    };
+                    Line::Voice { at, voice, part, staff }
+                }
+                "instr" => self.instr(at)?,
+                "pedal" => {
+                    let part = self.part()?;
                     let t = self.word("`down` or `up`")?;
                     let down = match t.text.as_str() {
                         "down" => true,
@@ -327,7 +336,7 @@ impl<'a> LineParser<'a> {
                             );
                         }
                     };
-                    Line::Pedal { at, voice, down }
+                    Line::Pedal { at, part, down }
                 }
                 "dyn" => {
                     let voice = self.voice()?;
@@ -436,7 +445,7 @@ impl<'a> LineParser<'a> {
 
     fn instr(&mut self, at: Time) -> PResult<Line> {
         const EXPECTED: &str = "an instrument name, `gm <n>`, `sfz \"<path>\"` or `drums`";
-        let voice = self.voice()?;
+        let part = self.part()?;
         let t = self.word(EXPECTED)?;
         let instrument = match t.text.as_str() {
             "gm" => {
@@ -456,11 +465,7 @@ impl<'a> LineParser<'a> {
                 );
             }
         };
-        Ok(Line::Instr {
-            at,
-            voice,
-            instrument,
-        })
+        Ok(Line::Instr { at, part, instrument })
     }
 
     // ---- terminals -------------------------------------------------------
@@ -468,6 +473,11 @@ impl<'a> LineParser<'a> {
     fn voice(&mut self) -> PResult<Voice> {
         let t = self.word("a voice number")?;
         self.positive(&t.text, t.col, "voice number")
+    }
+
+    fn part(&mut self) -> PResult<Part> {
+        let t = self.word("a part number")?;
+        self.positive(&t.text, t.col, "part number")
     }
 
     /// Unsigned decimal that fits in `T`.

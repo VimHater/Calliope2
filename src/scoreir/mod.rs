@@ -29,6 +29,10 @@ pub type Time = Ratio<u64>;
 /// Voice number (positive). One voice = one melodic line of notes/chords.
 pub type Voice = u32;
 
+/// Part number (positive). One part = the music of one player; it owns the
+/// instrument and the sustain pedal. Separate from voice numbers.
+pub type Part = u32;
+
 /// `vel` when a note line has no `vel=` field.
 pub const DEFAULT_VEL: u8 = 80;
 /// Level of a voice before its first `dyn` line.
@@ -225,7 +229,7 @@ impl Key {
     }
 }
 
-/// Which instrument plays a voice (`instr` line).
+/// Which instrument a part plays (`instr` line).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Instrument {
     /// Name from the instrument table (`Piano`, `Violin`). Not checked here:
@@ -269,26 +273,56 @@ pub enum Line {
     /// Time signature; `den` is one of [`METER_DENOMINATORS`].
     Meter { at: Time, num: u32, den: u32 },
     Key { at: Time, key: Key },
-    Instr { at: Time, voice: Voice, instrument: Instrument },
-    /// Only at `@0`.
-    Staff { at: Time, voice: Voice, name: String },
-    /// `down: true` = `pedal v down` (re-pedal if already down).
-    Pedal { at: Time, voice: Voice, down: bool },
+    /// Declares a part and its printed name. Only at `@0`.
+    Part { at: Time, part: Part, name: String },
+    /// Declares a voice: its part, and the staff (local to the part) it is
+    /// printed on; `None` = a staff of its own. Only at `@0`.
+    Voice { at: Time, voice: Voice, part: Part, staff: Option<String> },
+    /// Instrument of a part from `at` on.
+    Instr { at: Time, part: Part, instrument: Instrument },
+    /// `down: true` = `pedal p down` (re-pedal if already down). Per part.
+    Pedal { at: Time, part: Part, down: bool },
     Dyn { at: Time, voice: Voice, level: u8 },
 }
 
 /// Kind of a line, in canonical order at equal onset (§4 rule 2):
-/// global controls, per-voice controls, then notes.
+/// global controls, declarations, per-part and per-voice controls, notes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum LineKind {
     Tempo,
     Meter,
     Key,
+    Part,
+    Voice,
     Instr,
-    Staff,
     Pedal,
     Dyn,
     Note,
+}
+
+impl LineKind {
+    /// Keyword as written in `.sir` (`note` for notes).
+    pub fn name(self) -> &'static str {
+        match self {
+            LineKind::Tempo => "tempo",
+            LineKind::Meter => "meter",
+            LineKind::Key => "key",
+            LineKind::Part => "part",
+            LineKind::Voice => "voice",
+            LineKind::Instr => "instr",
+            LineKind::Pedal => "pedal",
+            LineKind::Dyn => "dyn",
+            LineKind::Note => "note",
+        }
+    }
+}
+
+/// What a control line belongs to: the whole score, one part, or one voice.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Owner {
+    Global,
+    Part(Part),
+    Voice(Voice),
 }
 
 impl Line {
@@ -299,22 +333,38 @@ impl Line {
             Line::Tempo { at, .. }
             | Line::Meter { at, .. }
             | Line::Key { at, .. }
+            | Line::Part { at, .. }
+            | Line::Voice { at, .. }
             | Line::Instr { at, .. }
-            | Line::Staff { at, .. }
             | Line::Pedal { at, .. }
             | Line::Dyn { at, .. } => *at,
         }
     }
 
-    /// Voice for notes and per-voice controls; `None` for global controls.
+    /// The voice a note, `voice` or `dyn` line is about.
     pub fn voice(&self) -> Option<Voice> {
+        match self.owner() {
+            Owner::Voice(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The part a `part`, `instr` or `pedal` line is about.
+    pub fn part(&self) -> Option<Part> {
+        match self.owner() {
+            Owner::Part(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Whose setting the line is: global, a part's, or a voice's. Orders
+    /// lines of one kind (§4 rule 2) and defines a control's slot (rule 4).
+    pub fn owner(&self) -> Owner {
         match self {
-            Line::Note(n) => Some(n.voice),
-            Line::Instr { voice, .. }
-            | Line::Staff { voice, .. }
-            | Line::Pedal { voice, .. }
-            | Line::Dyn { voice, .. } => Some(*voice),
-            Line::Tempo { .. } | Line::Meter { .. } | Line::Key { .. } => None,
+            Line::Note(n) => Owner::Voice(n.voice),
+            Line::Voice { voice, .. } | Line::Dyn { voice, .. } => Owner::Voice(*voice),
+            Line::Part { part, .. } | Line::Instr { part, .. } | Line::Pedal { part, .. } => Owner::Part(*part),
+            Line::Tempo { .. } | Line::Meter { .. } | Line::Key { .. } => Owner::Global,
         }
     }
 
@@ -324,8 +374,9 @@ impl Line {
             Line::Tempo { .. } => LineKind::Tempo,
             Line::Meter { .. } => LineKind::Meter,
             Line::Key { .. } => LineKind::Key,
+            Line::Part { .. } => LineKind::Part,
+            Line::Voice { .. } => LineKind::Voice,
             Line::Instr { .. } => LineKind::Instr,
-            Line::Staff { .. } => LineKind::Staff,
             Line::Pedal { .. } => LineKind::Pedal,
             Line::Dyn { .. } => LineKind::Dyn,
         }
@@ -338,10 +389,11 @@ impl Line {
         }
     }
 
-    /// Total order of §4 rule 2: onset, kind, voice, pitch. Two lines that
-    /// compare `Equal` occupy the same slot (a rule-4 or rule-5 duplicate).
+    /// Total order of §4 rule 2: onset, kind, owner (part or voice number),
+    /// pitch. Two lines that compare `Equal` occupy the same slot (a rule-4
+    /// or rule-5 duplicate).
     pub fn canonical_cmp(&self, other: &Line) -> Ordering {
-        let key = |l: &Line| (l.at(), l.kind(), l.voice(), l.as_note().map(|n| n.pitch));
+        let key = |l: &Line| (l.at(), l.kind(), l.owner(), l.as_note().map(|n| n.pitch));
         key(self).cmp(&key(other))
     }
 }

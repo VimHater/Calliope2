@@ -23,7 +23,7 @@ Score IR ──► perform ─┼─► audio     → .wav / live playback ─�
 | 0 | Score IR core | `.sir` | — | (prerequisite: parse, print, validate) |
 | 1 ✓ | `perform` + instrument table | — (shared layer) | — | overlapping same-key notes |
 | 1 ✓ | **MIDI** | `.mid` | — | channel allocation |
-| 2 | **LilyPond** | `.ly` (+ `.pdf`/`.svg`/`.png` if `lilypond` is installed) | — | spelling durations into notatable values |
+| 2 ✓ | **LilyPond** | `.ly` (+ `.pdf`/`.svg`/`.png` if `lilypond` is installed) | — | spelling durations into notatable values |
 | 3 | **Audio** | `.wav`, live playback | miniaudio, tsf, sfizz | FFI, sample-accurate events, dynamics per voice |
 | 4 | **Visualizer** | window | raylib | sync to the audio playhead |
 | later | MusicXML export, video export | `.musicxml`, `.mp4` | — / ffmpeg | — |
@@ -97,7 +97,9 @@ pub fn resolve(i: &Instrument, opts: &ResolveOptions) -> Result<Resolved, Target
 ```
 
 An unknown `Named` instrument is an error here (the Score IR deliberately does not
-check names). A voice with no `instr` line plays `Piano` until its first one.
+check names). A part with no `instr` line plays `Piano` until its first one.
+`perform` checks the instrument names of every declared part, even one without
+voices.
 `gm_program` is `None` for `drums` and for `sfz` (a custom patch has no GM number;
 MIDI writes no program change for it).
 
@@ -110,15 +112,16 @@ events per channel. `perform` builds it once.
 pub fn perform(score: &Score) -> Result<Performance, TargetError>;   // validates first
 
 pub struct Performance {
-    pub groups: Vec<Group>,             // one per channel / synth, by lowest voice
+    pub groups: Vec<Group>,             // one per channel / synth, by part then lowest voice
     pub events: Vec<PerfEvent>,         // sorted by (at, kind, group); at in score time
 }
 pub struct Group {
+    pub part: Part,
+    pub name: String,                      // the part's name
     pub voices: Vec<Voice>,
-    pub instruments: StepFn<Instrument>,   // instrument over time
-    pub levels: StepFn<u8>,                // dyn over time
+    pub instruments: StepFn<Instrument>,   // the part's instrument over time
+    pub levels: StepFn<u8>,                // dyn over time (same for all its voices)
     pub drums: bool,
-    pub name: String,                      // shared staff name, else instrument text
 }
 pub struct PerfEvent { pub at: Time, pub group: usize, pub kind: PerfKind }
 pub enum PerfKind {                     // declaration order = order at one instant
@@ -146,11 +149,12 @@ Rules `perform` enforces, so targets don't each re-solve them:
 | `vel=0` | dropped (MIDI note-on velocity 0 means note-off) |
 | `pitch.midi()` outside `0..=127` | `TargetError::PitchOutOfRange` naming the note |
 | Re-pedal (`down` while down) | `Pedal{down:false}` then `Pedal{down:true}` at the same time |
-| Pedals of a group's voices | one channel pedal: down while any voice's pedal is down; where one voice's span ends and a span starts, a re-pedal |
+| Pedal | per part (`pedal_spans(score, part)`); every group of the part gets it |
 
-**Grouping.** Voices share a group iff their instrument and their `dyn` level agree
-at every time (see §6.3). A voice that is `drums` at one time and pitched at
-another is `TargetError::MixedDrums`.
+**Grouping.** A group is the voices of one part whose `dyn` levels agree at every
+time (CC 11 is per channel, see §6.3); usually a part is one group. Two parts
+never share a group, even with the same instrument (two players). A part that
+is `drums` at one time and pitched at another is `TargetError::MixedDrums`.
 
 ---
 
@@ -162,7 +166,7 @@ Pure Rust, no dependency. Standard MIDI File **format 1**:
   time-signature meta (`dd = log2(den)`, exact because `den` is a power of two),
   key-signature meta (`Key::fifths`, mode). This fixes the prototype, which baked
   tempo into note lengths and wrote a constant 120 bpm.
-- **One track per group:** track name (staff name of its first voice), program
+- **One track per group:** track name (the part's name), program
   change, notes, CC 64 (pedal), CC 11 (level).
 - **Ticks:** 480 per quarter, `tick = round(at · 1920)`. Exact for every duration
   whose denominator divides 1920 (all of 1/64, triplets, quintuplets); others round
@@ -197,21 +201,34 @@ otherwise it writes the `.ly` and says so.
 ```rust
 pub struct LyOptions { pub title: Option<String> }
 pub fn write(score: &Score, opts: &LyOptions) -> Result<String, TargetError>;
-pub fn render(ly: &Path, format: LyFormat) -> Result<PathBuf, TargetError>;  // runs lilypond
+// Runs `lilypond` (or $CALLIOPE_LILYPOND); returns the file(s) written:
+// `output`, or one per page for multi-page SVG/PNG.
+pub fn render(ly: &str, output: &Path, format: LyFormat) -> Result<Vec<PathBuf>, TargetError>;
 ```
+
+Status: done (`src/targets/lilypond/`). Output targets LilyPond 2.24+ (tested
+with 2.26). Tempo, meter and key changes live in a `global` block of skips
+(`s1*n/d`) included in every staff; a bar cut short by a meter change gets
+`\set Timing.measureLength`. Every note carries its duration. A tempo unit
+with no single symbol (e.g. `1/12`) is converted to quarter notes.
 
 ### 5.1 Structure
 
-- `notation` (done) gives the layout: `staves()` (voices with the same `staff`
-  name share one; a voice without a `staff` line gets its own; a voice is printed
-  if it has a note or a `staff` line; ordered by lowest voice), `events(v)`
+- `notation` (done) gives the layout: `parts()` (parts in part-number order, each
+  with its staves; voices of a part with the same staff name share a staff; a
+  voice declared without a staff name gets its own; staves ordered by lowest
+  voice; parts without voices are skipped), `events(v)`
   (chords by onset, gaps as rests, from `@0` to the voice's last note), `bars()`
   (from `@0` until the music ends; a mid-bar meter change cuts the bar short; the
   last bar keeps its full length).
-- One `\new Staff` per entry of `notation::staves()`; voices on a staff become
-  `\new Voice` with `\voiceOne`, `\voiceTwo`, … (stems up/down).
-- `drums` voices: `\new DrumStaff \drummode { … }` with names from a GM key table
-  (`36 → bd`, `38 → sn`, `42 → hh`, …).
+- A part with one staff: `\new Staff \with { instrumentName = "<part>" }`. A part
+  with two or more staves: `\new PianoStaff \with { instrumentName = "<part>" }`
+  around plain `\new Staff`s (brace, one name, shared barlines). Staff names are
+  not written (they are local to a part, so they could clash as LilyPond ids).
+- Voices on a staff become `\new Voice` with `\voiceOne`, `\voiceTwo`, … (stems
+  up/down).
+- A `drums` part: `\new DrumStaff \drummode { … }` with names from a GM key table
+  (`36 → bassdrum`, `38 → acousticsnare`, `42 → closedhihat`, …).
 - **Clef** is not in the IR: pick treble if the staff's median pitch ≥ `C4`, else
   bass.
 - Global `tempo` / `meter` / `key` lines → `\tempo 4 = 120`, `\time 3/4`,
@@ -286,7 +303,9 @@ Quintuplets work the same way: five notes of `1/20` in one beat → `q = 5`, `p 
 `1/20 · 5/4 = 1/16` → `\tuplet 5/4 { …16 }`.
 
 Not handled: different odd factors in one span (a triplet nested in a
-quintuplet), and tuplets crossing a barline. Both → `TargetError::Unnotatable`.
+quintuplet) → `TargetError::Unnotatable`. A tuplet crossing a barline is cut
+and tied like any note; each bar then usually gets a bar-wide bracket. Notes
+shorter than a 128th are also `Unnotatable`, as are drum keys outside 35..81.
 
 #### Step 3: split into symbols
 
@@ -342,12 +361,19 @@ functions over `(onset, duration)` lists, unit-tested without LilyPond installed
 - `perform::levels(v)`: an isolated level → mark by table (`≤ 31 pp`, `≤ 47 p`,
   `≤ 63 mp`, `≤ 79 mf`, `≤ 95 f`, `> 95 ff`); a run of ≥ 3 strictly rising
   (falling) levels → `\<` (`\>`) from its first to its last step, mark at the end.
-- `perform::pedal_spans(v)` → `\sustainOn` / `\sustainOff`, printed only on the
-  lowest staff of voices sharing an instrument.
+- `perform::pedal_spans(part)` → `\sustainOn` / `\sustainOff`, printed once per
+  part, on the first voice of its lowest staff.
 
-**Tests.** Golden `.ly` per example. An integration test runs `lilypond` on each
-golden file and checks the exit code; it is skipped when `lilypond` is not
-installed.
+- Dynamics are printed only for voices with `dyn` lines; a mark that repeats
+  the previous one is dropped. Marks attach to the first note or rest starting
+  at or after their time; a mark at the very end uses `<>` (e.g. the final
+  `\sustainOff`).
+
+**Tests.** Golden `.ly` per example in `tests/golden/lilypond/` (regenerate with
+`CALLIOPE_BLESS=1 cargo test --test targets_lilypond`, then review the diff).
+An integration test runs `lilypond` on each golden file and fails on any error
+or warning (bar checks included); it is skipped when `lilypond` is not
+installed. Rhythm steps 1–3 have unit tests in `rhythm.rs`.
 
 ---
 
@@ -448,7 +474,7 @@ sample positions, and no NaN / clipping. No golden audio files.
 ## 7. Visualizer — phase 4, feature `visual`
 
 Separate binary (`src/bin/calliopev.rs`), raylib via hand-written bindings (plain
-C structs). Reads `notation::staves()` for lanes, `Score::voices()` for notes,
+C structs). Reads `notation::parts()` for lanes, `Score::voices()` for notes,
 `TempoMap` for x-positions, `Playback` for the playhead. Port the prototype's two
 modes (DAW lanes, falling-notes piano) and transport keys. Planned in detail when
 phase 3 is done.
@@ -485,8 +511,8 @@ then writes via `OUT.tmp` + rename so a failure never leaves a partial file.
 |---|---|---|
 | `.sir` / `sir` | canonical print | done |
 | `.mid`, `.midi` / `mid` | MIDI | done |
-| `.ly` / `ly` | LilyPond text | phase 2 |
-| `.pdf` `.svg` `.png` | LilyPond text, then the `lilypond` program | phase 2 |
+| `.ly` / `ly` | LilyPond text | done |
+| `.pdf` `.svg` `.png` | LilyPond text, then the `lilypond` program; without it, writes `OUT.ly` and exits 2 | done |
 | `.wav` / `wav` | audio render | phase 3 |
 
 | Flag | Meaning |
@@ -494,6 +520,7 @@ then writes via `OUT.tmp` + rename so a failure never leaves a partial file.
 | `-o, --output OUT` | required; `-` = stdout, then `--format` is required |
 | `--format F` | overrides the extension |
 | `--tpq N` | MIDI ticks per quarter, `1..=32767`, default 480 |
+| `--title TEXT` | title above the score (LilyPond outputs) |
 | `--sso DIR` | SSO root (also env `CALLIOPE_SSO`); audio, phase 3 |
 | `--sf2 FILE` | General MIDI soundfont; audio, phase 3 |
 | `--rate HZ` | sample rate, default 48000; audio, phase 3 |
@@ -517,14 +544,14 @@ pub enum TargetError {
     Invalid(Vec<Violation>),              // score not well-formed
     UnknownInstrument(String),
     PitchOutOfRange { at: Time, voice: Voice, pitch: Pitch },
-    MixedDrums { voice: Voice },          // drums at one time, pitched at another
+    MixedDrums { part: Part },            // drums at one time, pitched at another
     TooManyChannels(usize),
     MidiLimit(String),                    // tempo, meter or time SMF cannot hold
-    Unnotatable { at: Time, voice: Voice },
+    Unnotatable { at: Time, voice: Voice, reason: String },
     LilypondNotFound,
-    Lilypond { status: i32, stderr: String },
-    Synth(String),                        // sfizz/tsf load failure
-    Io(std::io::Error),
+    Lilypond { status: Option<i32>, stderr: String },   // None: killed by a signal
+    Synth(String),                        // sfizz/tsf load failure (phase 3)
+    Io(String),                           // message; keeps TargetError: PartialEq
 }
 ```
 
@@ -532,10 +559,13 @@ pub enum TargetError {
 
 ## 10. Open decisions
 
-1. **Piano grand staff.** Should two staves of one piano print joined (brace,
-   shared pedal)? The IR does not say which staves form one instrument. Options:
-   infer (consecutive staves whose voices are all the same `Named` keyboard
-   instrument), or add an IR line. Proposal: infer for now.
+1. **Piano grand staff.** Decided: the IR gets parts (`scoreir.md` §2.2
+   **Parts, voices and staves**, rule 8, §12.5): `part` and `voice` lines replace
+   `staff`, and `instr` and `pedal` move from voice to part. A part with two or
+   more staves prints as one braced system (`\new PianoStaff \with {
+   instrumentName = "<part>" }`), with pedal marks once under its lowest staff.
+   `perform` groups by part (split further only by differing `dyn` levels), so
+   the pedal-span merging and "identical spans" rules are gone. Implemented.
 2. **Windows.** Decided: no Unix-only APIs or libraries anywhere (no
    `std::os::unix`, no POSIX-only C calls in the shim; paths via `std::path`).
    Builds and CI target Linux for now; Windows (MSVC) builds come after phase 3.

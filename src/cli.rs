@@ -14,6 +14,7 @@
 
 use crate::scoreir::{ParseError, Score, Violation, parse_with_lines, print, validate};
 use crate::targets::TargetError;
+use crate::targets::lilypond::{self, LyFormat, LyOptions};
 use crate::targets::midi::{self, MidiOptions};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fmt;
@@ -62,6 +63,8 @@ pub enum Command {
         #[command(flatten)]
         midi: MidiArgs,
         #[command(flatten)]
+        ly: LyArgs,
+        #[command(flatten)]
         audio: AudioArgs,
     },
     /// Play a score live (not implemented yet: phase 3).
@@ -82,6 +85,13 @@ pub struct MidiArgs {
     #[arg(long, value_name = "N", default_value_t = 480,
           value_parser = clap::value_parser!(u16).range(1..=32767))]
     pub tpq: u16,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct LyArgs {
+    /// Title printed above the score (LilyPond outputs).
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -131,7 +141,7 @@ pub fn run(cli: Cli) -> u8 {
     let result = match cli.command {
         Command::Check { files } => check(&files),
         Command::Fmt { check, files } => fmt(&files, check),
-        Command::Build { input, output, format, midi, audio: _ } => build(&input, &output, format, &midi),
+        Command::Build { input, output, format, midi, ly, audio: _ } => build(&input, &output, format, &midi, &ly),
         Command::Play { .. } => Err(Failure::Usage("live playback is not implemented yet (phase 3)".into())),
     };
     match result {
@@ -277,7 +287,13 @@ fn fmt(files: &[PathBuf], check_only: bool) -> Result<u8, Failure> {
     Ok(code)
 }
 
-fn build(input: &Path, output: &Path, format: Option<Format>, midi_args: &MidiArgs) -> Result<u8, Failure> {
+fn build(
+    input: &Path,
+    output: &Path,
+    format: Option<Format>,
+    midi_args: &MidiArgs,
+    ly_args: &LyArgs,
+) -> Result<u8, Failure> {
     let format = match format.or_else(|| Format::from_path(output)) {
         Some(f) => f,
         None if is_stdio(output) => {
@@ -290,21 +306,50 @@ fn build(input: &Path, output: &Path, format: Option<Format>, midi_args: &MidiAr
             )));
         }
     };
-    let not_yet = |what: &str, phase: u8| {
-        Err(Failure::Usage(format!("{what} output is not implemented yet (phase {phase})")))
+    let engraved = match format {
+        Format::Pdf => Some(LyFormat::Pdf),
+        Format::Svg => Some(LyFormat::Svg),
+        Format::Png => Some(LyFormat::Png),
+        Format::Wav => {
+            return Err(Failure::Usage("audio output is not implemented yet (phase 3)".into()));
+        }
+        Format::Sir | Format::Mid | Format::Ly => None,
     };
-    match format {
-        Format::Sir | Format::Mid => {}
-        Format::Ly | Format::Pdf | Format::Svg | Format::Png => return not_yet("LilyPond", 2),
-        Format::Wav => return not_yet("audio", 3),
+    if engraved.is_some() && is_stdio(output) {
+        return Err(Failure::Usage("PDF, SVG and PNG cannot be written to stdout".into()));
     }
 
     let score = load(input)?;
+    let ly_opts = LyOptions { title: ly_args.title.clone() };
     let bytes = match format {
         Format::Sir => print(&score).into_bytes(),
         Format::Mid => midi::write(&score, &MidiOptions { ticks_per_quarter: midi_args.tpq })
             .map_err(|e| target_failure(input, e))?,
-        _ => unreachable!("rejected above"),
+        Format::Ly => lilypond::write(&score, &ly_opts).map_err(|e| target_failure(input, e))?.into_bytes(),
+        Format::Pdf | Format::Svg | Format::Png => {
+            let ly = lilypond::write(&score, &ly_opts).map_err(|e| target_failure(input, e))?;
+            let format = engraved.expect("set above");
+            return match lilypond::render(&ly, output, format) {
+                Ok(files) => {
+                    if files != [output] {
+                        let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+                        eprintln!("calliope: {} pages: {}", files.len(), names.join(", "));
+                    }
+                    Ok(SUCCESS)
+                }
+                Err(TargetError::LilypondNotFound) => {
+                    let ly_path = output.with_extension("ly");
+                    write_output(&ly_path, ly.as_bytes())?;
+                    Err(Failure::Usage(format!(
+                        "`lilypond` not found on PATH (or set CALLIOPE_LILYPOND); wrote {} instead",
+                        ly_path.display()
+                    )))
+                }
+                Err(e @ TargetError::Lilypond { .. }) => Err(target_failure(input, e)),
+                Err(e) => Err(Failure::Usage(e.to_string())),
+            };
+        }
+        Format::Wav => unreachable!("rejected above"),
     };
     write_output(output, &bytes)?;
     Ok(SUCCESS)

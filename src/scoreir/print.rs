@@ -109,12 +109,17 @@ impl fmt::Display for Line {
             Line::Tempo { unit, bpm, .. } => write!(f, "tempo {} = {bpm}", fmt_time(*unit)),
             Line::Meter { num, den, .. } => write!(f, "meter {num}/{den}"),
             Line::Key { key, .. } => write!(f, "key {key}"),
-            Line::Instr {
-                voice, instrument, ..
-            } => write!(f, "instr {voice} {instrument}"),
-            Line::Staff { voice, name, .. } => write!(f, "staff {voice} {}", quoted(name)),
-            Line::Pedal { voice, down, .. } => {
-                write!(f, "pedal {voice} {}", if *down { "down" } else { "up" })
+            Line::Part { part, name, .. } => write!(f, "part {part} {}", quoted(name)),
+            Line::Voice { voice, part, staff, .. } => {
+                write!(f, "voice {voice} {part}")?;
+                match staff {
+                    Some(name) => write!(f, " {}", quoted(name)),
+                    None => Ok(()),
+                }
+            }
+            Line::Instr { part, instrument, .. } => write!(f, "instr {part} {instrument}"),
+            Line::Pedal { part, down, .. } => {
+                write!(f, "pedal {part} {}", if *down { "down" } else { "up" })
             }
             Line::Dyn { voice, level, .. } => write!(f, "dyn {voice} {level}"),
         }

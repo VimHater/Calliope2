@@ -10,6 +10,10 @@
 @0     tempo 1/4 = 100
 @0     meter 2/4
 @0     key C major
+@0     part 1 "Upper"
+@0     part 2 "Lower"
+@0     voice 1 1
+@0     voice 2 2
 @0     instr 1 Piano
 @0     instr 2 Piano
 

@@ -4,45 +4,67 @@
 //! Functions here assume a well-formed score
 //! ([`is_well_formed`](crate::scoreir::is_well_formed)).
 
-use crate::scoreir::{Line, Note, Score, Time, Voice};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::scoreir::{Line, Note, Part, Score, Time, Voice};
+use std::collections::BTreeMap;
 
 // ---------------------------------------------------------------------------
-// Staves
+// Parts and staves
 // ---------------------------------------------------------------------------
+
+/// A part as printed: its name and its staves, top to bottom.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PartLayout {
+    pub part: Part,
+    /// From the `part` line; printed as the instrument name.
+    pub name: String,
+    /// In order of their lowest voice number. Two or more = a braced system.
+    pub staves: Vec<Staff>,
+}
 
 /// A printed staff and the voices on it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Staff {
-    /// From the `staff` line; `None` for a voice with no `staff` line
-    /// (which gets a staff of its own).
+    /// From the `voice` lines (local to the part); `None` for a voice
+    /// declared without a staff name, which gets a staff of its own.
     pub name: Option<String>,
     /// Ascending voice numbers.
     pub voices: Vec<Voice>,
 }
 
-/// Staves in order of their lowest voice number (`docs/scoreir.md` §12.3).
-///
-/// A voice is printed if it has a note or a `staff` line. Voices with the
-/// same staff name share a staff; a voice with no `staff` line gets its own.
-pub fn staves(score: &Score) -> Vec<Staff> {
-    let mut printed: BTreeSet<Voice> = score.notes().map(|n| n.voice).collect();
-    let mut name_of: BTreeMap<Voice, &str> = BTreeMap::new();
+/// Parts in part-number order, each with its staves (`docs/scoreir.md`
+/// §2.2). Every declared voice is printed; parts without voices are not.
+pub fn parts(score: &Score) -> Vec<PartLayout> {
+    let mut names: BTreeMap<Part, &str> = BTreeMap::new();
+    let mut voices: BTreeMap<Voice, (Part, Option<&str>)> = BTreeMap::new();
     for line in &score.lines {
-        if let Line::Staff { voice, name, .. } = line {
-            name_of.insert(*voice, name);
-            printed.insert(*voice);
+        match line {
+            Line::Part { part, name, .. } => {
+                names.entry(*part).or_insert(name);
+            }
+            Line::Voice { voice, part, staff, .. } => {
+                voices.entry(*voice).or_insert((*part, staff.as_deref()));
+            }
+            _ => {}
         }
     }
 
-    let mut out: Vec<Staff> = Vec::new();
-    for v in printed {
-        match name_of.get(&v) {
-            Some(name) => match out.iter_mut().find(|s| s.name.as_deref() == Some(*name)) {
-                Some(staff) => staff.voices.push(v),
-                None => out.push(Staff { name: Some(name.to_string()), voices: vec![v] }),
-            },
-            None => out.push(Staff { name: None, voices: vec![v] }),
+    let mut out: Vec<PartLayout> = Vec::new();
+    for (&part, &name) in &names {
+        let mut staves: Vec<Staff> = Vec::new();
+        for (&v, &(p, staff)) in &voices {
+            if p != part {
+                continue;
+            }
+            match staff {
+                Some(s) => match staves.iter_mut().find(|x| x.name.as_deref() == Some(s)) {
+                    Some(x) => x.voices.push(v),
+                    None => staves.push(Staff { name: Some(s.to_string()), voices: vec![v] }),
+                },
+                None => staves.push(Staff { name: None, voices: vec![v] }),
+            }
+        }
+        if !staves.is_empty() {
+            out.push(PartLayout { part, name: name.to_string(), staves });
         }
     }
     out

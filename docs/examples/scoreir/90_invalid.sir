@@ -4,6 +4,10 @@
 
 @0     meter 4/4           ; ERROR [4] no `tempo` at @0
 @0     key C major
+@0     part 1 "Piano"
+@0     part 2 "Piano"      ; ERROR [8] part name already used by part 1
+@0     voice 1 1
+@0     voice 2 1
 @0     pedal 1 up          ; ERROR [7] pedal released while not down
 @0     dyn 1 200           ; ERROR [6] dyn level > 127
 @0     1/4  1  C4
@@ -12,7 +16,8 @@
 @1/4   1/4  2  F4          ; ERROR [1] not sorted: @1/4 after @1/2
 @3/4   1/2  1  D4
 @1     1/4  1  E4          ; ERROR [5] overlap in voice 1: D4 sounds until @5/4
+@1     1/4  3  C4          ; ERROR [8] voice 3 is not declared
 @5/4   0    1  F4          ; ERROR [3] zero duration
 @3/2   1/4  1  G4   vel=200   ; ERROR [6] velocity > 127
 @3/2   1/4  1  G4          ; ERROR [5] chord has the same pitch twice
-@7/4   staff 1 "upper"     ; ERROR [4] `staff` only allowed at @0
+@7/4   voice 1 1 "upper"   ; ERROR [4] `voice` only allowed at @0

@@ -220,7 +220,7 @@ fn build_errors() {
     // Target error.
     let o = calliope(
         &["build", "-", "-o", s(&out)],
-        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n@0 instr 1 Kazoo\n",
+        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n@0 part 1 \"K\"\n@0 instr 1 Kazoo\n",
     );
     assert_eq!(code(&o), 1);
     assert_eq!(stderr(&o), "<stdin>: error: unknown instrument `Kazoo`\n");
@@ -230,11 +230,39 @@ fn build_errors() {
     let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.foo"]);
     assert_eq!(code(&o), 2);
     assert!(stderr(&o).contains("cannot tell the format of `x.foo`"));
-    let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.ly"]);
-    assert_eq!((code(&o), stderr(&o).as_str()), (2, "calliope: LilyPond output is not implemented yet (phase 2)\n"));
     let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.wav"]);
     assert_eq!(code(&o), 2);
     let o = run(&["build", s(&example("01_scale.sir")), "-o", "x.mid", "--tpq", "0"]);
+    assert_eq!(code(&o), 2);
+}
+
+#[test]
+fn build_lilypond() {
+    let dir = scratch("build_lilypond");
+    let src = example("05_ensemble.sir");
+    let score = parse(&std::fs::read_to_string(&src).unwrap()).unwrap();
+
+    // .ly equals the library output; --title goes into the header.
+    let out = dir.join("a.ly");
+    let o = run(&["build", s(&src), "-o", s(&out), "--title", "Ensemble"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let opts = calliope::targets::lilypond::LyOptions { title: Some("Ensemble".into()) };
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), calliope::targets::lilypond::write(&score, &opts).unwrap());
+
+    // .pdf without lilypond: the .ly is written next to it, exit 2.
+    let pdf = dir.join("b.pdf");
+    let o = Command::new(env!("CARGO_BIN_EXE_calliope"))
+        .args(["build", s(&src), "-o", s(&pdf)])
+        .env("CALLIOPE_LILYPOND", dir.join("no-such-lilypond"))
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("not found"), "{}", stderr(&o));
+    assert!(dir.join("b.ly").exists());
+    assert!(!pdf.exists());
+
+    // Engraved formats cannot go to stdout.
+    let o = run(&["build", s(&src), "-o", "-", "--format", "pdf"]);
     assert_eq!(code(&o), 2);
 }
 

@@ -1,7 +1,7 @@
 //! `targets::notation`: staves, events (chords + rests), bars.
 
 use calliope::scoreir::{Score, Time, parse};
-use calliope::targets::notation::{Bar, Event, Staff, bars, events, staves};
+use calliope::targets::notation::{Bar, Event, PartLayout, Staff, bars, events, parts};
 use std::path::PathBuf;
 
 fn example(name: &str) -> Score {
@@ -39,39 +39,51 @@ fn staff(name: Option<&str>, voices: &[u32]) -> Staff {
     Staff { name: name.map(str::to_string), voices: voices.to_vec() }
 }
 
-// ---- staves ---------------------------------------------------------------
+fn part(part: u32, name: &str, staves: Vec<Staff>) -> PartLayout {
+    PartLayout { part, name: name.to_string(), staves }
+}
+
+// ---- parts ----------------------------------------------------------------
 
 #[test]
-fn staves_piano_split() {
-    // Voices 1 and 3 share "rightHand": two staves, not three.
+fn parts_piano_split() {
+    // Voices 1 and 3 share "rightHand": one part, two staves.
     assert_eq!(
-        staves(&example("04_piano_split.sir")),
-        [staff(Some("rightHand"), &[1, 3]), staff(Some("leftHand"), &[2])]
+        parts(&example("04_piano_split.sir")),
+        [part(1, "Piano", vec![staff(Some("rightHand"), &[1, 3]), staff(Some("leftHand"), &[2])])]
     );
 }
 
 #[test]
-fn staves_drums_share_one() {
-    assert_eq!(staves(&example("07_drums.sir")), [staff(Some("drums"), &[1, 2])]);
+fn parts_drums_share_one_staff() {
+    assert_eq!(parts(&example("07_drums.sir")), [part(1, "Drums", vec![staff(Some("kit"), &[1, 2])])]);
 }
 
 #[test]
-fn staves_without_staff_lines() {
-    assert_eq!(staves(&example("01_scale.sir")), [staff(None, &[1])]);
-    // Unnamed voices each get their own staff; ordered by lowest voice.
-    let s = score("@0 staff 3 \"a\"\n@0 1/4 1 C4\n@0 1/4 2 C4\n@0 1/4 3 C4\n@0 1/4 4 C4\n");
+fn parts_one_staff_each() {
+    assert_eq!(parts(&example("01_scale.sir")), [part(1, "Piano", vec![staff(None, &[1])])]);
     assert_eq!(
-        staves(&s),
-        [staff(None, &[1]), staff(None, &[2]), staff(Some("a"), &[3]), staff(None, &[4])]
+        parts(&example("05_ensemble.sir")),
+        [part(1, "Violin", vec![staff(None, &[1])]), part(2, "Bass", vec![staff(None, &[2])])]
     );
 }
 
 #[test]
-fn staves_skip_voices_without_notes_or_staff() {
-    // Voice 2 has only an `instr` line: not printed. Voice 3 has a `staff`
-    // line but no notes: printed (empty staff).
-    let s = score("@0 instr 2 Violin\n@0 staff 3 \"x\"\n@0 1/4 1 C4\n");
-    assert_eq!(staves(&s), [staff(None, &[1]), staff(Some("x"), &[3])]);
+fn parts_order_and_local_staff_names() {
+    // Parts in part-number order; staves by lowest voice; unnamed voices get
+    // their own staff; the same staff name in two parts is two staves; a part
+    // without voices is not printed.
+    let s = score(concat!(
+        "@0 part 1 \"B\"\n@0 part 2 \"A\"\n@0 part 3 \"Empty\"\n",
+        "@0 voice 1 2 \"up\"\n@0 voice 2 1 \"up\"\n@0 voice 3 2\n@0 voice 4 2 \"up\"\n@0 voice 5 1\n",
+    ));
+    assert_eq!(
+        parts(&s),
+        [
+            part(1, "B", vec![staff(Some("up"), &[2]), staff(None, &[5])]),
+            part(2, "A", vec![staff(Some("up"), &[1, 4]), staff(None, &[3])]),
+        ]
+    );
 }
 
 // ---- events ---------------------------------------------------------------

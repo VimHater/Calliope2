@@ -6,7 +6,13 @@ use calliope::targets::perform::{
     PedalSpan, PerfKind, Performance, Seconds, StepFn, TempoMap, levels, pedal_spans, perform,
 };
 
-const HEADER: &str = "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n";
+/// Part 1 "Piano" with voices 1 and 2.
+const HEADER: &str = concat!(
+    "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n",
+    "@0 part 1 \"Piano\"\n@0 voice 1 1\n@0 voice 2 1\n",
+);
+
+const GLOBALS: &str = "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n";
 
 fn t(n: u64, d: u64) -> Time {
     Time::new(n, d)
@@ -106,52 +112,62 @@ fn velocity_zero_is_dropped() {
 
 #[test]
 fn grouping() {
-    // 1 and 3: Piano, default level → one group; 2: Violin; 4: Piano but
-    // its own dyn; 5 and 6: drums.
-    let p = perf(concat!(
-        "@0 instr 2 Violin\n@0 instr 5 drums\n@0 instr 6 drums\n@0 dyn 4 60\n",
-        "@0 1/4 1 C4\n@0 1/4 2 C4\n@0 1/4 3 C4\n@0 1/4 4 C4\n@0 1/4 5 C2\n@0 1/4 6 D2\n",
-    ));
-    let v: Vec<(Vec<u32>, bool, &str)> =
-        p.groups.iter().map(|g| (g.voices.clone(), g.drums, g.name.as_str())).collect();
+    // Part 1 Piano: voices 1, 2 (default level) and 4 (own dyn) → two groups.
+    // Part 2 Violin: voice 3. Part 3 Drums: voices 5, 6.
+    let src = format!(
+        "{GLOBALS}{}",
+        concat!(
+            "@0 part 1 \"Piano\"\n@0 part 2 \"Violin\"\n@0 part 3 \"Kit\"\n",
+            "@0 voice 1 1\n@0 voice 2 1\n@0 voice 3 2\n@0 voice 4 1\n@0 voice 5 3\n@0 voice 6 3\n",
+            "@0 instr 2 Violin\n@0 instr 3 drums\n@0 dyn 4 60\n",
+            "@0 1/4 1 C4\n@0 1/4 2 E4\n@0 1/4 3 C4\n@0 1/4 4 G4\n@0 1/4 5 C2\n@0 1/4 6 D2\n",
+        )
+    );
+    let p = perform(&parse(&src).unwrap()).unwrap();
+    let v: Vec<(u32, Vec<u32>, bool, &str)> =
+        p.groups.iter().map(|g| (g.part, g.voices.clone(), g.drums, g.name.as_str())).collect();
     assert_eq!(
         v,
         [
-            (vec![1, 3], false, "Piano"),
-            (vec![2], false, "Violin"),
-            (vec![4], false, "Piano"),
-            (vec![5, 6], true, "drums"),
+            (1, vec![1, 2], false, "Piano"),
+            (1, vec![4], false, "Piano"),
+            (2, vec![3], false, "Violin"),
+            (3, vec![5, 6], true, "Kit"),
         ]
     );
-    assert_eq!(events(&p, 2)[0], (t(0, 1), PerfKind::Level { level: 60 }));
+    assert_eq!(events(&p, 1)[0], (t(0, 1), PerfKind::Level { level: 60 }));
 }
 
 #[test]
-fn group_name_from_shared_staff() {
-    let p = perf("@0 staff 1 \"rh\"\n@0 staff 2 \"rh\"\n@0 1/4 1 C4\n@0 1/4 2 E4\n");
-    assert_eq!(p.groups[0].name, "rh");
-    let p = perf("@0 staff 1 \"rh\"\n@0 staff 2 \"lh\"\n@0 1/4 1 C4\n@0 1/4 2 E4\n");
-    assert_eq!(p.groups[0].name, "Piano");
+fn two_parts_with_one_instrument_stay_apart() {
+    let src = format!(
+        "{GLOBALS}{}",
+        "@0 part 1 \"Piano I\"\n@0 part 2 \"Piano II\"\n@0 voice 1 1\n@0 voice 2 2\n@0 1/4 1 C4\n@0 1/4 2 C4\n"
+    );
+    let p = perform(&parse(&src).unwrap()).unwrap();
+    let names: Vec<&str> = p.groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["Piano I", "Piano II"]);
 }
 
 #[test]
-fn pedal_of_a_group_is_the_union() {
-    // Voice 1 pedals 0..1/2 and re-pedals at 1/2..1; voice 2 holds 1/4..3/4.
-    let p = perf(concat!(
-        "@0 pedal 1 down\n@0 1 1 C4\n@1/4 pedal 2 down\n@1/2 pedal 1 down\n@3/4 pedal 2 up\n",
-        "@1 pedal 1 up\n",
-    ));
-    let pedal: Vec<(Time, PerfKind)> =
-        events(&p, 0).into_iter().filter(|e| matches!(e.1, Pedal { .. })).collect();
-    assert_eq!(
-        pedal,
-        [
-            (t(0, 1), Pedal { down: true }),
-            (t(1, 2), Pedal { down: false }),
-            (t(1, 2), Pedal { down: true }),
-            (t(1, 1), Pedal { down: false }),
-        ]
-    );
+fn pedal_belongs_to_the_part() {
+    // One pedal line set for part 1; both groups of the part get it.
+    let p = perf("@0 pedal 1 down\n@0 dyn 2 50\n@0 1 1 C4\n@0 1 2 E3\n@1/2 pedal 1 down\n@1 pedal 1 up\n");
+    assert_eq!(p.groups.len(), 2, "voice 2 has its own level");
+    for g in 0..2 {
+        let pedal: Vec<(Time, PerfKind)> =
+            events(&p, g).into_iter().filter(|e| matches!(e.1, Pedal { .. })).collect();
+        assert_eq!(
+            pedal,
+            [
+                (t(0, 1), Pedal { down: true }),
+                (t(1, 2), Pedal { down: false }),
+                (t(1, 2), Pedal { down: true }),
+                (t(1, 1), Pedal { down: false }),
+            ],
+            "group {g}"
+        );
+    }
 }
 
 #[test]
@@ -169,5 +185,5 @@ fn errors() {
     assert_eq!(run("@0 instr 1 Kazoo\n"), TargetError::UnknownInstrument("Kazoo".into()));
     assert!(matches!(run("@0 1/4 1 A9\n"), TargetError::PitchOutOfRange { voice: 1, .. }));
     assert!(matches!(run("@0 1/4 1 Cb-1\n"), TargetError::PitchOutOfRange { .. }));
-    assert_eq!(run("@0 instr 1 drums\n@1 instr 1 Piano\n"), TargetError::MixedDrums { voice: 1 });
+    assert_eq!(run("@0 instr 1 drums\n@1 instr 1 Piano\n"), TargetError::MixedDrums { part: 1 });
 }

@@ -4,18 +4,17 @@
 ;
 ; Pedal: pressed at the first chord, then re-pedalled at every chord change
 ; (`down` while already down = lift and press at the same instant), released
-; at the end. Both voices get the same pedal lines; back ends merge them
-; because both voices are the same Piano.
+; at the end. Both hands are one part (one pianist, one pedal): a grand
+; staff, and the pedal is a line of the part, not of a voice.
 
 @0     tempo 1/4 = 90
 @0     meter 4/4
 @0     key G major
+@0     part 1 "Piano"
+@0     voice 1 1 "rightHand"
+@0     voice 2 1 "leftHand"
 @0     instr 1 Piano
-@0     instr 2 Piano
-@0     staff 1 "rightHand"
-@0     staff 2 "leftHand"
 @0     pedal 1 down
-@0     pedal 2 down
 
 ; ---- bar 1 ----
 @0     1/2  1  G4          ; I
@@ -23,24 +22,20 @@
 @0     1/2  1  D5
 @0     1/2  2  G2
 @1/2   pedal 1 down        ; re-pedal
-@1/2   pedal 2 down
 @1/2   1/2  1  G4          ; IV
 @1/2   1/2  1  C5
 @1/2   1/2  1  E5
 @1/2   1/2  2  C3
 ; ---- bar 2 ----
 @1     pedal 1 down        ; re-pedal
-@1     pedal 2 down
 @1     1/2  1  F#4         ; V
 @1     1/2  1  A4
 @1     1/2  1  D5
 @1     1/2  2  D3
 @3/2   pedal 1 down        ; re-pedal
-@3/2   pedal 2 down
 @3/2   1/2  1  G4   vel=100   ; I
 @3/2   1/2  1  B4   vel=100
 @3/2   1/2  1  D5   vel=100
 @3/2   1/2  2  G2   vel=100
 ; ---- end ----
 @2     pedal 1 up
-@2     pedal 2 up
