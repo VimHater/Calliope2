@@ -239,6 +239,14 @@ Rule 5 is what makes a voice printable as a single LilyPond voice and checkable
 for counterpoint (one pitch, or one chord, per voice at any time). Music IR
 lowering guarantees it by the voice-splitting rule of §12.
 
+**Rule 5 is kept (decided 2026-12-11, measured on real music).** Importing 21
+piano pieces (`musicxml.md`), with grace notes, ornaments and arpeggios realized
+as sound, needed an extra voice for 146 of 46 583 notes (0.3 %): 89 from
+arpeggios (a rolled chord's notes overlap), 57 written overlaps or chord notes
+of another length, none from grace notes or ornaments. Overlap inside a line is
+written as an extra voice of the same part and staff, which loses nothing in
+sound; consumers keep the simple one-chord-at-a-time model.
+
 Numbers are printed **canonically**: rationals reduced (`2/4` → `1/2`), integers
 without `/1`. So `parse(print(s)) == s` and `print(parse(t)) == t` for canonical
 `t`, which makes golden tests a plain text diff.

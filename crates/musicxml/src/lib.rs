@@ -81,6 +81,9 @@ pub enum Kind {
     Skipped,
     /// Imported, but not exactly (rounded, assumed, or simplified).
     Approximated,
+    /// A notation turned into sound by a fixed interpretation (staccato as
+    /// half length, a trill as 32nds, …).
+    Realized,
 }
 
 /// How often something happened, and where first.
@@ -128,6 +131,7 @@ impl fmt::Display for Report {
             (Kind::Split, "moved to an extra voice (invariant 5)"),
             (Kind::Skipped, "not imported"),
             (Kind::Approximated, "approximated"),
+            (Kind::Realized, "realized as sound"),
         ] {
             let rows: Vec<_> = self.items.iter().filter(|((k, _), _)| *k == kind).collect();
             if rows.is_empty() {

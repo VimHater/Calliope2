@@ -322,9 +322,9 @@ fn build(
         Format::Sir => print(&score).into_bytes(),
         Format::Mid => midi::write(&score, &MidiOptions { ticks_per_quarter: midi_args.tpq })
             .map_err(|e| target_failure(input, e))?,
-        Format::Ly => lilypond::write(&score, &ly_opts).map_err(|e| target_failure(input, e))?.into_bytes(),
+        Format::Ly => ly_text(input, &score, &ly_opts)?.into_bytes(),
         Format::Pdf | Format::Svg | Format::Png => {
-            let ly = lilypond::write(&score, &ly_opts).map_err(|e| target_failure(input, e))?;
+            let ly = ly_text(input, &score, &ly_opts)?;
             let format = engraved.expect("set above");
             return match lilypond::render(&ly, output, format) {
                 Ok(files) => {
@@ -353,6 +353,15 @@ fn build(
     };
     write_output(output, &bytes)?;
     Ok(SUCCESS)
+}
+
+/// LilyPond text; approximation warnings go to stderr.
+fn ly_text(input: &Path, score: &Score, opts: &LyOptions) -> Result<String, Failure> {
+    let (text, warnings) = lilypond::write_with_warnings(score, opts).map_err(|e| target_failure(input, e))?;
+    for w in &warnings {
+        eprintln!("{}: warning: {w}", display_name(input));
+    }
+    Ok(text)
 }
 
 /// Render with the built-in or `--sf2` SoundFont; warnings go to stderr.

@@ -140,6 +140,41 @@ pub fn layout(pieces: &[Piece], bars: &[Bar], cuts: &[Time]) -> Result<Vec<Tok>,
     Ok(out)
 }
 
+/// Round every piece boundary and cut strictly inside `bar` to a multiple of
+/// `grid` from the bar's start; pieces that shrink to nothing are dropped.
+/// The fallback for a bar whose exact rhythm cannot be written (realized
+/// ornaments and generated music can have any length): the result is an
+/// approximation, but every length in the bar is then a multiple of `grid`.
+pub fn quantize_bar(pieces: &mut Vec<Piece>, cuts: &mut [Time], bar: &Bar, grid: Time) {
+    let (start, end) = (bar.start, bar.end());
+    let snap = |t: Time| -> Time {
+        if t <= start || t >= end {
+            return t;
+        }
+        (start + ((t - start) / grid).round() * grid).min(end)
+    };
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    for p in pieces.iter() {
+        let (a, b) = (snap(p.at), snap(p.at + p.dur));
+        if b > a {
+            out.push(Piece { at: a, dur: b - a, what: p.what });
+        }
+    }
+    // Keep the sequence gap-free: each piece starts where the previous ends.
+    for i in 1..out.len() {
+        let prev_end = out[i - 1].at + out[i - 1].dur;
+        if out[i].at != prev_end {
+            let end = out[i].at + out[i].dur;
+            out[i].at = prev_end;
+            out[i].dur = end - prev_end;
+        }
+    }
+    *pieces = out;
+    for c in cuts.iter_mut() {
+        *c = snap(*c);
+    }
+}
+
 // ---- step 1 ---------------------------------------------------------------
 
 /// A piece, or the part of one inside a bar.
@@ -624,6 +659,25 @@ mod tests {
         // Cuts inside notes change nothing.
         let toks = layout(&pieces(&[(t(1, 1), true)]), &bars((4, 4), 1), &[t(1, 2)]).unwrap();
         assert_eq!(show(&toks), "n0:1");
+    }
+
+    #[test]
+    fn quantize_bar_rounds_only_that_bar() {
+        // Bar 1 holds 12 notes of 13/384 plus a remainder: not notatable.
+        let mut spec: Vec<(Time, bool)> = vec![(t(13, 384), true); 12];
+        spec.push((t(1, 1) - t(13, 32), false));
+        spec.push((t(1, 3), true)); // bar 2: a triplet half, left alone
+        spec.push((t(2, 3), false));
+        let mut p = pieces(&spec);
+        let b = bars((4, 4), 2);
+        assert!(layout(&p, &b, &[]).is_err());
+        let mut cuts = [t(1, 100)];
+        quantize_bar(&mut p, &mut cuts, &b[0], t(1, 64));
+        assert_eq!(cuts, [t(1, 64)]);
+        assert!(p.iter().filter(|x| x.at < t(1, 1)).all(|x| (x.dur / t(1, 64)).is_integer()));
+        assert_eq!(p.iter().filter(|x| x.at >= t(1, 1)).count(), 2, "bar 2 untouched");
+        let s = show(&layout(&p, &b, &[]).unwrap());
+        assert!(s.ends_with("| \\tuplet 3/2 { n12:2 r1 }"), "{s}");
     }
 
     #[test]

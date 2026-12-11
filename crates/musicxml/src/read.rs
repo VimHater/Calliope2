@@ -3,7 +3,8 @@
 //! here knows about repeats or Score IR voices; `build` does that.
 
 use crate::{Error, Kind, Loc, Report};
-use calliope::scoreir::{Instrument, Key, Letter, Mode, Pitch, PitchClass, Time};
+use calliope::scoreir::{DEFAULT_VEL, Instrument, Key, Letter, Mode, Pitch, PitchClass, Time};
+use std::collections::HashMap;
 use num_rational::Ratio;
 use roxmltree::Node;
 
@@ -49,6 +50,27 @@ pub struct MNote {
     pub pitch: Pitch,
     pub tie_start: bool,
     pub tie_stop: bool,
+    /// Velocity (accents raise it from the default).
+    pub vel: u8,
+    /// Articulation: the note sounds for this fraction of its written length
+    /// (staccato 1/2).
+    pub len: Option<Time>,
+    pub ornament: Option<Ornament>,
+    /// `<arpeggiate>`: `Some(true)` rolls top down.
+    pub arpeggio: Option<bool>,
+    /// A grace note given time by its main note.
+    pub grace: bool,
+}
+
+/// An ornament, turned into notes by `build` (it needs the key signature to
+/// spell the neighbour notes). Accidentals come from `<accidental-mark>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ornament {
+    Trill { upper: Option<i8> },
+    /// `upper: true` is MusicXML's `inverted-mordent` (principal, upper, principal).
+    Mordent { upper: bool, acc: Option<i8> },
+    /// `inverted: false`: upper, principal, lower, principal.
+    Turn { inverted: bool, upper: Option<i8>, lower: Option<i8> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +81,8 @@ pub enum Event {
     Dynamic(u8),
     Wedge(Wedge),
     Pedal(Pedal),
+    /// A fermata on a note or rest lasting this long.
+    Fermata(Time),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,29 +173,47 @@ fn read_measure(m: Node, st: &mut PartState, loc: &Loc, report: &mut Report) -> 
     let mut events: Vec<(Pos, Event)> = Vec::new();
     let mut notes: Vec<(Pos, Pos, MNote)> = Vec::new();
     let mut ending_stops = false;
+    let mut graces: HashMap<String, Vec<Grace>> = HashMap::new();
+    // Time the current main note lent to its grace notes; its chord notes
+    // start that much later too.
+    let mut chord_shift = Pos::from_integer(0);
 
     for child in m.children().filter(Node::is_element) {
         match child.tag_name().name() {
             "attributes" => read_attributes(child, st, cursor, &mut events, loc, report),
             "note" => {
                 let is_chord = child.children().any(|n| n.has_tag_name("chord"));
-                if child.children().any(|n| n.has_tag_name("grace")) {
-                    report.add(Kind::Skipped, "grace note", loc);
+                let voice = text_of(child, "voice").unwrap_or("1").trim().to_string();
+                if let Some(g) = child.children().find(|n| n.has_tag_name("grace")) {
+                    // Kept until the next note of the voice, which lends it time.
+                    if let Some(pitch) = read_pitch(child, st, loc, report) {
+                        graces.entry(voice).or_default().push(Grace {
+                            pitch,
+                            chord: is_chord,
+                            slash: g.attribute("slash") == Some("yes"),
+                            steal: g.attribute("steal-time-following").and_then(|v| v.parse::<i64>().ok()),
+                        });
+                    }
                     continue;
                 }
-                let dur = Pos::new(num::<i64>(child, "duration").unwrap_or(0), 4 * st.divisions);
-                let onset = if is_chord { last_onset } else { cursor };
+                let written = Pos::new(num::<i64>(child, "duration").unwrap_or(0), 4 * st.divisions);
+                let marks = note_marks(child, loc, report);
+                let is_rest = child.children().any(|n| n.has_tag_name("rest"));
+                let is_cue = child.children().any(|n| n.has_tag_name("cue"));
+                let base = if is_chord { last_onset } else { cursor };
                 if !is_chord {
                     last_onset = cursor;
-                    cursor += dur;
+                    cursor += written;
                     furthest = furthest.max(cursor);
                 }
-                count_notations(child, loc, report);
-                if child.children().any(|n| n.has_tag_name("cue")) {
+                if marks.fermata && !is_cue && !is_chord {
+                    events.push((base, Event::Fermata(to_time(written))));
+                }
+                if is_cue {
                     report.add(Kind::Skipped, "cue note (not played)", loc);
                     continue;
                 }
-                if child.children().any(|n| n.has_tag_name("rest")) {
+                if is_rest {
                     continue;
                 }
                 if child.children().any(|n| n.has_tag_name("unpitched")) {
@@ -179,21 +221,34 @@ fn read_measure(m: Node, st: &mut PartState, loc: &Loc, report: &mut Report) -> 
                     continue;
                 }
                 let Some(pitch) = read_pitch(child, st, loc, report) else { continue };
-                if dur <= Pos::from_integer(0) {
+                if written <= Pos::from_integer(0) {
                     report.add(Kind::Skipped, "note without a duration", loc);
                     continue;
                 }
+                // Grace notes before this note take time from its start.
+                if !is_chord {
+                    chord_shift = Pos::from_integer(0);
+                    if let Some(gs) = graces.remove(&voice) {
+                        chord_shift = place_graces(&gs, base, written, &voice, child, &mut notes, loc, report);
+                    }
+                }
+                let (onset, dur) = (base + chord_shift, written - chord_shift);
                 let tie = |kind: &str| {
                     child.children().any(|n| n.has_tag_name("tie") && n.attribute("type") == Some(kind))
                 };
                 let note = MNote {
                     at: Time::default(),
                     dur: Time::default(),
-                    voice: text_of(child, "voice").unwrap_or("1").trim().to_string(),
+                    voice,
                     staff: num::<u32>(child, "staff").unwrap_or(1),
                     pitch,
                     tie_start: tie("start"),
                     tie_stop: tie("stop"),
+                    vel: marks.vel.unwrap_or(DEFAULT_VEL),
+                    len: marks.len,
+                    ornament: marks.ornament,
+                    arpeggio: marks.arpeggio,
+                    grace: false,
                 };
                 notes.push((onset, dur, note));
             }
@@ -250,11 +305,12 @@ fn read_measure(m: Node, st: &mut PartState, loc: &Loc, report: &mut Report) -> 
     if ending_stops {
         st.ending = None;
     }
+    for _ in graces.values().flatten() {
+        report.add(Kind::Skipped, "grace note with no note after it in the measure", loc);
+    }
 
-    let to_time = |p: Pos| -> Time {
-        if *p.numer() <= 0 { Time::default() } else { Time::new(*p.numer() as u64, *p.denom() as u64) }
-    };
     out.len = to_time(furthest);
+    share_chord_articulations(&mut notes);
     for (onset, dur, mut n) in notes {
         if onset < Pos::from_integer(0) {
             report.add(Kind::Approximated, "note before the measure start (moved to it)", loc);
@@ -428,21 +484,203 @@ fn dynamic_level(name: &str) -> Option<(u8, bool)> {
     }
 }
 
-/// Count `<notations>` content that is not imported (ties and tuplets are:
-/// as merged notes and exact durations).
-fn count_notations(note: Node, loc: &Loc, report: &mut Report) {
+/// MusicXML usually marks a chord's staccato or accent on one of its notes;
+/// it applies to the whole chord (same voice and onset, grace notes apart).
+fn share_chord_articulations(notes: &mut [(Pos, Pos, MNote)]) {
+    let mut chords: HashMap<(String, Pos), (Option<Time>, u8)> = HashMap::new();
+    for (at, _, n) in notes.iter().filter(|x| !x.2.grace) {
+        let e = chords.entry((n.voice.clone(), *at)).or_insert((None, DEFAULT_VEL));
+        if let Some(l) = n.len {
+            e.0 = Some(e.0.map_or(l, |o| o.min(l)));
+        }
+        e.1 = e.1.max(n.vel);
+    }
+    for (at, _, n) in notes.iter_mut().filter(|x| !x.2.grace) {
+        let (len, vel) = chords[&(n.voice.clone(), *at)];
+        n.len = len;
+        n.vel = vel;
+    }
+}
+
+fn to_time(p: Pos) -> Time {
+    if *p.numer() <= 0 { Time::default() } else { Time::new(*p.numer() as u64, *p.denom() as u64) }
+}
+
+/// A grace note waiting for the note it belongs to.
+struct Grace {
+    pitch: Pitch,
+    /// Sounds with the previous grace note.
+    chord: bool,
+    /// Slashed: an acciaccatura (quick); unslashed: an appoggiatura.
+    slash: bool,
+    /// `steal-time-following`, in percent of the main note.
+    steal: Option<i64>,
+}
+
+/// Place grace notes at the start of a main note at `at` lasting `dur`;
+/// returns the time they take from it.
+///
+/// - `steal-time-following` given: that share of the main note.
+/// - one unslashed grace note (appoggiatura): half the main note, two thirds
+///   if the main note is dotted.
+/// - otherwise (acciaccaturas, groups): a 32nd each, at most half the main
+///   note in total.
+#[allow(clippy::too_many_arguments)]
+fn place_graces(
+    gs: &[Grace],
+    at: Pos,
+    dur: Pos,
+    voice: &str,
+    main: Node,
+    notes: &mut Vec<(Pos, Pos, MNote)>,
+    loc: &Loc,
+    report: &mut Report,
+) -> Pos {
+    // Chorded grace notes sound together: one event each.
+    let mut events: Vec<Vec<Pitch>> = Vec::new();
+    for g in gs {
+        match events.last_mut() {
+            Some(e) if g.chord => e.push(g.pitch),
+            _ => events.push(vec![g.pitch]),
+        }
+    }
+    let k = events.len() as i64;
+    let total = if let Some(pct) = gs[0].steal {
+        dur * Pos::new(pct.clamp(1, 90), 100)
+    } else if k == 1 && !gs[0].slash {
+        report.add(Kind::Realized, "appoggiatura (takes half the main note)", loc);
+        if *dur.numer() % 3 == 0 { dur * Pos::new(2, 3) } else { dur / 2 }
+    } else {
+        (Pos::new(1, 32) * k).min(dur / 2)
+    };
+    if k > 1 || gs[0].slash || gs[0].steal.is_some() {
+        for _ in gs {
+            report.add(Kind::Realized, "grace note (a 32nd taken from the next note)", loc);
+        }
+    }
+    let each = total / k;
+    let staff = num::<u32>(main, "staff").unwrap_or(1);
+    for (i, ev) in events.iter().enumerate() {
+        for &pitch in ev {
+            let note = MNote {
+                at: Time::default(),
+                dur: Time::default(),
+                voice: voice.to_string(),
+                staff,
+                pitch,
+                tie_start: false,
+                tie_stop: false,
+                vel: DEFAULT_VEL,
+                len: None,
+                ornament: None,
+                arpeggio: None,
+                grace: true,
+            };
+            notes.push((at + each * i as i64, each, note));
+        }
+    }
+    total
+}
+
+/// What a note's `<notations>` change about how it sounds.
+#[derive(Default)]
+struct Marks {
+    len: Option<Time>,
+    vel: Option<u8>,
+    ornament: Option<Ornament>,
+    arpeggio: Option<bool>,
+    fermata: bool,
+}
+
+/// Read `<notations>`: articulations, ornaments, arpeggios and fermatas are
+/// realized; everything else (slurs, fingering, …) is counted as skipped.
+/// Ties and tuplets are handled elsewhere.
+fn note_marks(note: Node, loc: &Loc, report: &mut Report) -> Marks {
+    let mut m = Marks::default();
     for n in note.children().filter(|n| n.has_tag_name("notations")) {
         for x in n.children().filter(Node::is_element) {
             match x.tag_name().name() {
                 "tied" | "tuplet" => {}
-                "articulations" | "ornaments" | "technical" => {
+                "articulations" => {
                     for a in x.children().filter(Node::is_element) {
-                        report.add(Kind::Skipped, format!("{} `{}`", x.tag_name().name(), a.tag_name().name()), loc);
+                        let name = a.tag_name().name();
+                        let (len, vel, what) = match name {
+                            "staccato" => (Some(Time::new(1, 2)), None, "staccato (half length)"),
+                            "staccatissimo" | "spiccato" => (Some(Time::new(1, 4)), None, "staccatissimo (quarter length)"),
+                            "detached-legato" => (Some(Time::new(3, 4)), None, "portato (three quarters length)"),
+                            "tenuto" => (None, None, "tenuto (full length)"),
+                            "accent" => (None, Some(100), "accent (velocity 100)"),
+                            "strong-accent" => (None, Some(110), "strong accent (velocity 110)"),
+                            _ => {
+                                report.add(Kind::Skipped, format!("articulations `{name}`"), loc);
+                                continue;
+                            }
+                        };
+                        if let Some(l) = len {
+                            m.len = Some(m.len.map_or(l, |old| old.min(l)));
+                        }
+                        if let Some(v) = vel {
+                            m.vel = Some(m.vel.map_or(v, |old| old.max(v)));
+                        }
+                        report.add(Kind::Realized, what, loc);
+                    }
+                }
+                "ornaments" => {
+                    let mut above = None;
+                    let mut below = None;
+                    for a in x.children().filter(|c| c.has_tag_name("accidental-mark")) {
+                        let acc = a.text().and_then(|t| accidental_value(t.trim()));
+                        if a.attribute("placement") == Some("below") { below = acc } else { above = acc }
+                    }
+                    for o in x.children().filter(Node::is_element) {
+                        let name = o.tag_name().name();
+                        let (orn, what) = match name {
+                            "accidental-mark" | "wavy-line" => continue,
+                            "trill-mark" => (Ornament::Trill { upper: above }, "trill (32nds with the upper neighbour)"),
+                            "mordent" => (Ornament::Mordent { upper: false, acc: below.or(above) }, "mordent"),
+                            "inverted-mordent" => (Ornament::Mordent { upper: true, acc: above.or(below) }, "inverted mordent"),
+                            "turn" | "delayed-turn" => {
+                                (Ornament::Turn { inverted: false, upper: above, lower: below }, "turn (four equal notes)")
+                            }
+                            "inverted-turn" | "delayed-inverted-turn" => {
+                                (Ornament::Turn { inverted: true, upper: above, lower: below }, "inverted turn")
+                            }
+                            _ => {
+                                report.add(Kind::Skipped, format!("ornaments `{name}`"), loc);
+                                continue;
+                            }
+                        };
+                        m.ornament = Some(orn);
+                        report.add(Kind::Realized, what, loc);
+                    }
+                }
+                "arpeggiate" => {
+                    m.arpeggio = Some(x.attribute("direction") == Some("down"));
+                }
+                "fermata" => {
+                    m.fermata = true;
+                    report.add(Kind::Realized, "fermata (tempo halved for the note)", loc);
+                }
+                "technical" => {
+                    for a in x.children().filter(Node::is_element) {
+                        report.add(Kind::Skipped, format!("technical `{}`", a.tag_name().name()), loc);
                     }
                 }
                 other => report.add(Kind::Skipped, format!("notation `{other}`"), loc),
             }
         }
+    }
+    m
+}
+
+fn accidental_value(name: &str) -> Option<i8> {
+    match name {
+        "sharp" => Some(1),
+        "natural" => Some(0),
+        "flat" => Some(-1),
+        "double-sharp" | "sharp-sharp" => Some(2),
+        "flat-flat" | "double-flat" => Some(-2),
+        _ => None,
     }
 }
 

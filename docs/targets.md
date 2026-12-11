@@ -314,8 +314,15 @@ quarter stays outside: `c'4 \tuplet 3/2 { d'4 e' f' } g'4`.
 Quintuplets work the same way: five notes of `1/20` in one beat → `q = 5`, `p = 4`,
 `1/20 · 5/4 = 1/16` → `\tuplet 5/4 { …16 }`.
 
-Not handled: different odd factors in one span (a triplet nested in a
-quintuplet) → `TargetError::Unnotatable`. A tuplet crossing a barline is cut
+**Bars that cannot be written exactly** (different odd factors in one span,
+such as a triplet nested in a quintuplet, or lengths such as `13/384` that
+realized ornaments or generated music produce) are rounded: every note
+boundary and mark time inside that bar snaps to the nearest 64th from the
+bar's start (`rhythm::quantize_bar`), and `write_with_warnings` returns a
+warning naming the voice and bar (`calliope build` prints it). Other bars stay
+exact. Only a bar that still cannot be written after rounding is
+`TargetError::Unnotatable`. The Score IR allows any length, so the preview must
+not fail on one. A tuplet crossing a barline is cut
 and tied like any note; each bar then usually gets a bar-wide bracket. Notes
 shorter than a 128th are also `Unnotatable`, as are drum keys outside 35..81.
 
@@ -341,6 +348,9 @@ it lives in one function so it can change.
 **Rests** follow their own rules, so the beats stay visible:
 
 1. A bar with no notes is one bar rest `R` (`R1`, `R2.`, `R1*5/8`), centred.
+   In every voice but a staff's first it is an invisible spacer (`s1`), so a
+   voice that plays only now and then (for example one split off to keep
+   `scoreir.md` invariant 5) does not fill the staff with rests.
 2. A rest that starts off the beat first fills up to the next beat with plain
    values, smallest first: `r16 r8` (not `r8.`).
 3. Then whole beats, in groups of 2, 4, … beats that start on a multiple of the
@@ -403,7 +413,9 @@ functions over `(onset, duration)` lists, unit-tested without LilyPond installed
   part, on the first voice of its lowest staff.
 
 - Dynamics are printed only for voices with `dyn` lines; a mark that repeats
-  the previous one is dropped. Marks attach to the first note or rest starting
+  the previous one is dropped, and a mark already printed at the same time by
+  an earlier voice of the same staff is not printed again (a part's voices
+  usually share its dynamics). Marks attach to the first note or rest starting
   at or after their time; a mark at the very end uses `<>` (e.g. the final
   `\sustainOff`).
 

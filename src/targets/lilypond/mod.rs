@@ -29,6 +29,8 @@ use super::perform::{self, pedal_spans};
 use crate::scoreir::print::fmt_time;
 use crate::scoreir::{Instrument, Line, Mode, Part, Score, Time, Voice, validate};
 use rhythm::{Piece, Sym, Tok};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,8 +44,17 @@ pub struct LyOptions {
     pub title: Option<String>,
 }
 
-/// The whole score as `.ly` text.
+/// The whole score as `.ly` text. See [`write_with_warnings`].
 pub fn write(score: &Score, opts: &LyOptions) -> Result<String, TargetError> {
+    write_with_warnings(score, opts).map(|(text, _)| text)
+}
+
+/// The whole score as `.ly` text, plus a warning for every bar whose rhythm
+/// had to be approximated. A bar that cannot be written exactly (any length
+/// is valid in the Score IR) is rounded to 64ths
+/// ([`rhythm::quantize_bar`]); only a bar that still cannot be written is an
+/// error.
+pub fn write_with_warnings(score: &Score, opts: &LyOptions) -> Result<(String, Vec<String>), TargetError> {
     let violations = validate(score);
     if !violations.is_empty() {
         return Err(TargetError::Invalid(violations));
@@ -51,6 +62,7 @@ pub fn write(score: &Score, opts: &LyOptions) -> Result<String, TargetError> {
     let bars = notation::bars(score);
     let total = bars.last().map_or(Time::default(), |b| b.end());
     let parts = notation::parts(score);
+    let warnings = RefCell::new(Vec::new());
 
     let mut out = String::new();
     writeln!(out, "\\version \"{LY_VERSION}\"\n").unwrap();
@@ -66,7 +78,7 @@ pub fn write(score: &Score, opts: &LyOptions) -> Result<String, TargetError> {
         let pedal_voice = (!pedal_spans(score, part.part).is_empty())
             .then(|| part.staves.last().map(|s| s.voices[0]))
             .flatten();
-        let ctx = StaffCtx { score, bars: &bars, total, drums, part: part.part, pedal_voice };
+        let ctx = StaffCtx { score, bars: &bars, total, drums, part: part.part, pedal_voice, warnings: &warnings };
         if part.staves.len() > 1 {
             out.push_str(&format!(
                 "    \\new PianoStaff \\with {{ instrumentName = {} }} <<\n",
@@ -81,7 +93,7 @@ pub fn write(score: &Score, opts: &LyOptions) -> Result<String, TargetError> {
         }
     }
     out.push_str("  >>\n  \\layout { }\n}\n");
-    Ok(out)
+    Ok((out, warnings.into_inner()))
 }
 
 /// What writing one staff needs.
@@ -93,6 +105,7 @@ struct StaffCtx<'a> {
     part: Part,
     /// The voice that carries the part's pedal marks, if any.
     pedal_voice: Option<Voice>,
+    warnings: &'a RefCell<Vec<String>>,
 }
 
 impl StaffCtx<'_> {
@@ -112,6 +125,9 @@ impl StaffCtx<'_> {
         out.push_str(&format!(" <<\n{ind}  \\global\n"));
 
         let clef = (!self.drums).then(|| clef(self.score, &staff.voices));
+        // Dynamics already printed on this staff, so a second voice with the
+        // same level at the same time does not print it again.
+        let mut printed: BTreeSet<(Time, String)> = BTreeSet::new();
         for (k, &v) in staff.voices.iter().enumerate() {
             out.push_str(&format!("{ind}  \\new {voice_ctx} = \"v{v}\" {{\n"));
             let mut head = Vec::new();
@@ -130,7 +146,17 @@ impl StaffCtx<'_> {
                 out.push_str(&format!("{ind}    {}\n", head.join(" ")));
             }
             let pedal = (self.pedal_voice == Some(v)).then_some(self.part);
-            let body = voice_body(self.score, v, self.bars, self.total, self.drums, pedal)?;
+            let style = VoiceStyle { pedal, spacer_bars: k > 0 };
+            let body = voice_body(
+                self.score,
+                v,
+                self.bars,
+                self.total,
+                self.drums,
+                style,
+                &mut printed,
+                &mut self.warnings.borrow_mut(),
+            )?;
             let body_ind = if self.drums { format!("{ind}      ") } else { format!("{ind}    ") };
             for line in body.lines() {
                 out.push_str(&format!("{body_ind}{line}\n"));
@@ -233,17 +259,33 @@ fn tempo(unit: Time, bpm: u32) -> String {
     }
 }
 
-/// One voice's music, one bar per line.
+/// How a voice is printed within its staff.
+#[derive(Clone, Copy)]
+struct VoiceStyle {
+    /// Print this part's pedal marks in this voice.
+    pedal: Option<Part>,
+    /// An empty bar is a spacer (`s`), not a bar rest: for every voice but a
+    /// staff's first, so a voice that plays only now and then (for example
+    /// one split off for an arpeggio) does not fill the staff with rests.
+    spacer_bars: bool,
+}
+
+/// One voice's music, one bar per line. `printed` holds the dynamics
+/// already printed on the staff; this voice skips those and adds its own.
+#[allow(clippy::too_many_arguments)]
 fn voice_body(
     score: &Score,
     v: Voice,
     bars: &[notation::Bar],
     total: Time,
     drums: bool,
-    pedal: Option<Part>,
+    style: VoiceStyle,
+    printed: &mut BTreeSet<(Time, String)>,
+    warnings: &mut Vec<String>,
 ) -> Result<String, TargetError> {
+    let pedal = style.pedal;
     let events = notation::events(score, v);
-    let pieces: Vec<Piece> = events
+    let mut pieces: Vec<Piece> = events
         .iter()
         .enumerate()
         .map(|(i, e)| Piece { at: e.at(), dur: e.dur(), what: matches!(e, Event::Chord { .. }).then_some(i) })
@@ -254,18 +296,36 @@ fn voice_body(
     let mut marks: Vec<(Time, String)> = Vec::new();
     let has_dyn = score.lines.iter().any(|l| matches!(l, Line::Dyn { voice, .. } if *voice == v));
     if has_dyn {
-        marks.extend(dynamics::level_marks(&perform::levels(score, v), bars));
+        for m in dynamics::level_marks(&perform::levels(score, v), bars) {
+            if printed.insert(m.clone()) {
+                marks.push(m);
+            }
+        }
     }
     if let Some(p) = pedal {
         marks.extend(dynamics::pedal_marks(&pedal_spans(score, p)));
     }
     marks.sort_by_key(|m| m.0);
-    let cuts: Vec<Time> = marks.iter().map(|m| m.0).collect();
-    let toks = rhythm::layout(&pieces, bars, &cuts).map_err(|e| TargetError::Unnotatable {
-        at: e.at,
-        voice: v,
-        reason: e.reason,
-    })?;
+    let mut cuts: Vec<Time> = marks.iter().map(|m| m.0).collect();
+    // A bar that cannot be written exactly is rounded to 64ths, once.
+    let mut rounded: Vec<usize> = Vec::new();
+    let toks = loop {
+        match rhythm::layout(&pieces, bars, &cuts) {
+            Ok(toks) => break toks,
+            Err(e) => {
+                let b = bars.partition_point(|bar| bar.end() <= e.at);
+                if b >= bars.len() || rounded.contains(&b) {
+                    return Err(TargetError::Unnotatable { at: e.at, voice: v, reason: e.reason });
+                }
+                rhythm::quantize_bar(&mut pieces, &mut cuts, &bars[b], Time::new(1, 64));
+                rounded.push(b);
+                warnings.push(format!(
+                    "voice {v}, bar {}: rhythm rounded to 64ths for notation ({})",
+                    bars[b].number, e.reason
+                ));
+            }
+        }
+    };
 
     // Chord text per event.
     let mut chord_text: Vec<String> = Vec::with_capacity(events.len());
@@ -310,9 +370,10 @@ fn voice_body(
                 words.push(w);
             }
             Tok::BarRest { len, at } => {
+                let rest = if style.spacer_bars { "s" } else { "R" };
                 let mut w = match Sym::exact(len) {
-                    Some(sym) => format!("R{}", sym.to_ly()),
-                    None => format!("R1*{}/{}", len.numer(), len.denom()),
+                    Some(sym) => format!("{rest}{}", sym.to_ly()),
+                    None => format!("{rest}1*{}/{}", len.numer(), len.denom()),
                 };
                 while let Some((_, m)) = pending.next_if(|m| m.0 <= at) {
                     w.push_str(&m);

@@ -88,9 +88,18 @@ fn clef_from_median_pitch() {
 }
 
 #[test]
+fn unwritable_bar_is_rounded_with_a_warning() {
+    // A triplet and a quintuplet in one beat: no bracket fits, so the bar is
+    // rounded to 64ths and a warning names it; other bars stay exact.
+    let src = format!("{HEADER}@0 1/12 1 C4\n@1/12 1/20 1 D4\n@2/15 7/60 1 E4\n@1 1/12 1 F4\n@13/12 1/12 1 G4\n@7/6 1/12 1 A4\n");
+    let (out, warnings) = calliope::targets::lilypond::write_with_warnings(&parse(&src).unwrap(), &LyOptions::default()).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("voice 1, bar 1: rhythm rounded to 64ths"), "{warnings:?}");
+    assert!(out.contains("\\tuplet 3/2 { f'8 g'8 a'8 }"), "bar 2 exact: {out}");
+}
+
+#[test]
 fn errors() {
-    let err = ly_of("@0 1/12 1 C4\n@1/12 1/20 1 D4\n@2/15 7/60 1 E4\n").unwrap_err();
-    assert!(matches!(err, TargetError::Unnotatable { voice: 1, .. }), "{err:?}");
     let err = ly_of("@0 instr 1 drums\n@0 1/4 1 C9\n").unwrap_err();
     match err {
         TargetError::Unnotatable { at, voice: 1, reason } => {
@@ -124,4 +133,20 @@ fn golden_files_engrave() {
         // Bar-check and other warnings mean the rhythm or layout is off.
         assert!(!stderr.contains("warning:"), "{name}: lilypond warnings:\n{stderr}");
     }
+}
+
+#[test]
+fn shared_staff_prints_dynamics_once_and_spaces_empty_bars() {
+    // Voices 1 and 2 on one staff with the same dynamics; voice 2 plays only
+    // in bar 2 (like a voice split off for an arpeggio).
+    let src = concat!(
+        "@0 tempo 1/4 = 120\n@0 meter 4/4\n@0 key C major\n@0 part 1 \"Piano\"\n",
+        "@0 voice 1 1 \"rh\"\n@0 voice 2 1 \"rh\"\n@0 dyn 1 40\n@0 dyn 2 40\n",
+        "@0 2 1 E5\n@1 1/4 2 C5\n",
+    );
+    let out = write(&parse(src).unwrap(), &LyOptions::default()).unwrap();
+    assert_eq!(out.matches("\\p").count(), 1, "{out}");
+    let v2 = &out[out.find("\"v2\"").unwrap()..];
+    assert!(v2.contains("s1 |"), "empty bar 1 of voice 2 is a spacer: {v2}");
+    assert!(!v2.contains("R1"), "{v2}");
 }

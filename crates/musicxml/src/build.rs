@@ -2,10 +2,10 @@
 //! allocate parts / voices / staves, and turn dynamics, hairpins and pedal
 //! marks into control lines.
 
-use crate::read::{Doc, Event, Measure, PartDoc, Pedal, Wedge};
+use crate::read::{Doc, Event, Measure, Ornament, PartDoc, Pedal, Wedge};
 use crate::{Error, Kind, Loc, Report};
 use calliope::scoreir::{
-    DEFAULT_VEL, Instrument, Key, Letter, Line, Mode, Note, Part, Pitch, PitchClass, Score, Time, Voice, validate,
+    Instrument, Key, Letter, Line, Mode, Note, Part, Pitch, PitchClass, Score, Time, Voice, validate,
 };
 use calliope::targets::instruments::TABLE;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,7 +50,7 @@ pub fn build(doc: &Doc, report: &mut Report) -> Result<Score, Error> {
     let played: Vec<(usize, Time)> = order.iter().copied().zip(starts).collect();
 
     let mut score = Score::new();
-    globals(doc, &played, &mut score, report);
+    let keys = globals(doc, &played, &mut score, report);
 
     let mut next_voice: Voice = 1;
     let mut names = BTreeSet::new();
@@ -66,7 +66,7 @@ pub fn build(doc: &Doc, report: &mut Report) -> Result<Score, Error> {
         if let Some(instrument) = instrument(part) {
             score.push(Line::Instr { at: Time::default(), part: p, instrument });
         }
-        let voices = part_notes(part, p, &played, &mut next_voice, &mut score, report);
+        let voices = part_notes(part, p, &played, &keys, &mut next_voice, &mut score, report);
         dynamics(part, &played, &voices, &mut score, report);
         pedal(part, p, &played, &mut score, report);
     }
@@ -125,12 +125,15 @@ fn play_order(ms: &[Measure], part: &str, report: &mut Report) -> Vec<usize> {
 }
 
 /// Tempo (from any part), meter and key (from the first part), written only
-/// where they change, with defaults at `@0`.
-fn globals(doc: &Doc, played: &[(usize, Time)], score: &mut Score, report: &mut Report) {
+/// where they change, with defaults at `@0`. Fermatas halve the tempo for
+/// their duration. Returns the key map (ornaments spell their neighbour notes
+/// with it).
+fn globals(doc: &Doc, played: &[(usize, Time)], score: &mut Score, report: &mut Report) -> BTreeMap<Time, Key> {
     let first = &doc.parts[0];
     let mut tempo: BTreeMap<Time, (Time, u32)> = BTreeMap::new();
     let mut meter: BTreeMap<Time, (u32, u32)> = BTreeMap::new();
     let mut key: BTreeMap<Time, Key> = BTreeMap::new();
+    let mut fermatas: Vec<(Time, Time, Loc)> = Vec::new();
     for (pi, part) in doc.parts.iter().enumerate() {
         for &(i, start) in played {
             let loc = Loc { part: part.id.clone(), measure: part.measures[i].number.clone() };
@@ -140,6 +143,7 @@ fn globals(doc: &Doc, played: &[(usize, Time)], score: &mut Score, report: &mut 
                     Event::Tempo { unit, bpm } => {
                         tempo.entry(at).or_insert((unit, bpm));
                     }
+                    Event::Fermata(d) => fermatas.push((at, at + d, loc.clone())),
                     Event::Meter { num, den } if pi == 0 => {
                         meter.insert(at, (num, den));
                     }
@@ -174,14 +178,41 @@ fn globals(doc: &Doc, played: &[(usize, Time)], score: &mut Score, report: &mut 
         report.add(Kind::Approximated, "no key at the start (C major assumed)", &start_loc);
         Key { tonic: PitchClass { letter: Letter::C, acc: 0 }, mode: Mode::Major }
     });
+    fermata_tempo(&mut tempo, fermatas, report);
     for (at, v) in changes(tempo) {
         score.push(Line::Tempo { at, unit: v.0, bpm: v.1 });
     }
     for (at, v) in changes(meter) {
         score.push(Line::Meter { at, num: v.0, den: v.1 });
     }
-    for (at, key) in changes(key) {
-        score.push(Line::Key { at, key });
+    for (at, k) in changes(key.clone()) {
+        score.push(Line::Key { at, key: k });
+    }
+    key
+}
+
+/// Halve the tempo over each fermata (overlapping ones merged), restoring it
+/// at the end. A fermata spanning a tempo change is left alone.
+fn fermata_tempo(tempo: &mut BTreeMap<Time, (Time, u32)>, mut spans: Vec<(Time, Time, Loc)>, report: &mut Report) {
+    spans.sort_by_key(|s| s.0);
+    let mut merged: Vec<(Time, Time, Loc)> = Vec::new();
+    for s in spans {
+        match merged.last_mut() {
+            Some(m) if s.0 <= m.1 => m.1 = m.1.max(s.1),
+            _ => merged.push(s),
+        }
+    }
+    for (t0, t1, loc) in merged {
+        if t1 <= t0 {
+            continue;
+        }
+        if tempo.range(t0..t1).any(|(t, _)| *t > t0) {
+            report.add(Kind::Approximated, "fermata over a tempo change (not held)", &loc);
+            continue;
+        }
+        let (unit, bpm) = *tempo.range(..=t0).next_back().expect("tempo at @0").1;
+        tempo.insert(t0, (unit, (bpm / 2).max(1)));
+        tempo.entry(t1).or_insert((unit, bpm));
     }
 }
 
@@ -211,6 +242,7 @@ fn instrument(part: &PartDoc) -> Option<Instrument> {
 }
 
 /// A note laid out in score time, before voice allocation.
+#[derive(Clone)]
 struct PNote {
     at: Time,
     dur: Time,
@@ -218,6 +250,16 @@ struct PNote {
     staff: u32,
     pitch: Pitch,
     measure: String,
+    vel: u8,
+    /// Articulation length factor, from the last tied segment, and that
+    /// segment's length: staccato shortens the end of a tied note.
+    len: Option<Time>,
+    last: Time,
+    ornament: Option<Ornament>,
+    arpeggio: Option<bool>,
+    /// Where the note came from, for the split report: `written`,
+    /// `grace note`, `ornament`, `arpeggio`.
+    origin: &'static str,
 }
 
 impl PNote {
@@ -232,6 +274,7 @@ fn part_notes(
     part: &PartDoc,
     p: Part,
     played: &[(usize, Time)],
+    keys: &BTreeMap<Time, Key>,
     next_voice: &mut Voice,
     score: &mut Score,
     report: &mut Report,
@@ -256,6 +299,8 @@ fn part_notes(
                     .filter(|&ix| notes[ix].end() == at);
                 if let Some(ix) = found {
                     notes[ix].dur += n.dur;
+                    notes[ix].last = n.dur;
+                    notes[ix].len = n.len;
                     let k = (notes[ix].voice.clone(), key.1);
                     if !n.tie_start {
                         open.remove(&k);
@@ -264,7 +309,20 @@ fn part_notes(
                 }
                 report.add(Kind::Approximated, "tie end without a matching start (new note)", &loc(&m.number));
             }
-            notes.push(PNote { at, dur: n.dur, voice: n.voice.clone(), staff: n.staff, pitch: n.pitch, measure: m.number.clone() });
+            notes.push(PNote {
+                at,
+                dur: n.dur,
+                voice: n.voice.clone(),
+                staff: n.staff,
+                pitch: n.pitch,
+                measure: m.number.clone(),
+                vel: n.vel,
+                len: n.len,
+                last: n.dur,
+                ornament: n.ornament,
+                arpeggio: n.arpeggio,
+                origin: if n.grace { "grace note" } else { "written" },
+            });
             if n.tie_start {
                 open.insert(key, notes.len() - 1);
             } else {
@@ -272,6 +330,8 @@ fn part_notes(
             }
         }
     }
+
+    let notes = realize(notes, keys, &part.id, report);
 
     // Group by MusicXML voice (numeric order when numbers).
     let mut by_voice: BTreeMap<(u64, String), Vec<PNote>> = BTreeMap::new();
@@ -334,7 +394,7 @@ fn part_notes(
                 } else {
                     "overlaps the previous note of its voice"
                 };
-                report.add(Kind::Split, reason, &loc(&n.measure));
+                report.add(Kind::Split, format!("{reason} ({})", n.origin), &loc(&n.measure));
             }
             let lane = &mut lanes[idx];
             if !(n.at == lane.at && n.dur == lane.dur && lane.end > Time::default()) {
@@ -342,10 +402,122 @@ fn part_notes(
                 lane.dur = n.dur;
             }
             lane.end = lane.end.max(n.end());
-            score.push(Line::Note(Note { at: n.at, dur: n.dur, voice: lane.voice, pitch: n.pitch, vel: DEFAULT_VEL }));
+            score.push(Line::Note(Note { at: n.at, dur: n.dur, voice: lane.voice, pitch: n.pitch, vel: n.vel }));
         }
     }
     voices
+}
+
+/// Articulations shorten notes, ornaments become notes, arpeggios stagger
+/// their chord (all after ties are merged).
+fn realize(notes: Vec<PNote>, keys: &BTreeMap<Time, Key>, part: &str, report: &mut Report) -> Vec<PNote> {
+    let mut out = Vec::with_capacity(notes.len());
+    for mut n in notes {
+        if let Some(f) = n.len {
+            let cut = n.last - n.last * f;
+            if cut < n.dur {
+                n.dur -= cut;
+            }
+        }
+        match n.ornament.take() {
+            Some(o) => {
+                let key = keys.range(..=n.at).next_back().map(|k| *k.1).expect("key at @0");
+                out.extend(ornament(&n, o, key));
+            }
+            None => out.push(n),
+        }
+    }
+
+    // Arpeggios: every marked note starting at one time, across voices and
+    // staves, rolls as one chord.
+    let mut groups: BTreeMap<Time, Vec<usize>> = BTreeMap::new();
+    for (i, n) in out.iter().enumerate() {
+        if n.arpeggio.is_some() {
+            groups.entry(n.at).or_default().push(i);
+        }
+    }
+    for (_, mut idx) in groups {
+        if idx.len() < 2 {
+            continue;
+        }
+        let down = idx.iter().any(|&i| out[i].arpeggio == Some(true));
+        idx.sort_by(|&a, &b| out[a].pitch.cmp(&out[b].pitch));
+        if down {
+            idx.reverse();
+        }
+        let shortest = idx.iter().map(|&i| out[i].dur).min().expect("non-empty");
+        let step = Time::new(1, 64).min(shortest / Time::from_integer(2 * idx.len() as u64));
+        for (k, &i) in idx.iter().enumerate() {
+            let shift = step * Time::from_integer(k as u64);
+            out[i].at += shift;
+            out[i].dur -= shift;
+            out[i].origin = "arpeggio";
+        }
+        let loc = Loc { part: part.to_string(), measure: out[idx[0]].measure.clone() };
+        report.add(Kind::Realized, "arpeggio (chord notes 1/64 apart, all ending together)", &loc);
+    }
+    out
+}
+
+/// The notes an ornament is played as. Neighbour notes follow the key
+/// signature unless the ornament has its own accidental.
+fn ornament(n: &PNote, o: Ornament, key: Key) -> Vec<PNote> {
+    let part = |at: Time, dur: Time, pitch: Pitch| PNote { at, dur, pitch, arpeggio: None, origin: "ornament", ..n.clone() };
+    let up = |acc| neighbour(n.pitch, true, acc, key);
+    let down = |acc| neighbour(n.pitch, false, acc, key);
+    let mut out = Vec::new();
+    match o {
+        Ornament::Trill { upper } => {
+            let step = Time::new(1, 32);
+            let q = n.dur / step;
+            let mut count = ((*q.numer() as f64 / *q.denom() as f64).round() as u64).max(2);
+            count -= count % 2;
+            let each = n.dur / Time::from_integer(count);
+            for k in 0..count {
+                let pitch = if k % 2 == 0 { n.pitch } else { up(upper) };
+                out.push(part(n.at + each * Time::from_integer(k), each, pitch));
+            }
+        }
+        Ornament::Mordent { upper, acc } => {
+            let g = Time::new(1, 32).min(n.dur / Time::from_integer(4));
+            let other = if upper { up(acc) } else { down(acc) };
+            out.push(part(n.at, g, n.pitch));
+            out.push(part(n.at + g, g, other));
+            out.push(part(n.at + g + g, n.dur - g - g, n.pitch));
+        }
+        Ornament::Turn { inverted, upper, lower } => {
+            let q = n.dur / Time::from_integer(4);
+            let (a, b) = if inverted { (down(lower), up(upper)) } else { (up(upper), down(lower)) };
+            for (k, pitch) in [a, n.pitch, b, n.pitch].into_iter().enumerate() {
+                out.push(part(n.at + q * Time::from_integer(k as u64), q, pitch));
+            }
+        }
+    }
+    out
+}
+
+/// The diatonic neighbour above or below, with `acc` or the key signature's
+/// accidental for its letter.
+fn neighbour(p: Pitch, up: bool, acc: Option<i8>, key: Key) -> Pitch {
+    let step = i32::from(p.octave) * 7 + p.class.letter as i32 + if up { 1 } else { -1 };
+    let letter = Letter::ALL[step.rem_euclid(7) as usize];
+    let octave = step.div_euclid(7) as i8;
+    let acc = acc.unwrap_or_else(|| signature_accidental(key, letter));
+    Pitch::new(letter, acc, octave).unwrap_or(p)
+}
+
+fn signature_accidental(key: Key, letter: Letter) -> i8 {
+    use Letter::*;
+    const SHARPS: [Letter; 7] = [F, C, G, D, A, E, B];
+    const FLATS: [Letter; 7] = [B, E, A, D, G, C, F];
+    let f = key.fifths().unwrap_or(0);
+    if f > 0 && SHARPS[..f as usize].contains(&letter) {
+        1
+    } else if f < 0 && FLATS[..(-f) as usize].contains(&letter) {
+        -1
+    } else {
+        0
+    }
 }
 
 /// Dynamic marks and hairpins → `dyn` lines for every voice of the part.

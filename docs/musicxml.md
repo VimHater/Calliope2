@@ -1,6 +1,6 @@
 # MusicXML importer
 
-Status: phase 1 implemented · 2026-12-11 · crate: `crates/musicxml` (`calliope-musicxml`)
+Status: phases 1–2 implemented · 2026-12-11 · crate: `crates/musicxml` (`calliope-musicxml`)
 
 Purpose: test whether the Score IR can hold the **sound** of real pieces
 (`scoreir.md` §3). The importer reads a MusicXML score and writes what it
@@ -18,7 +18,7 @@ Library: `calliope_musicxml::import(&bytes) -> Result<Import { score, report }, 
 The returned score is validated; an invariant violation is an importer bug
 (`Error::Invalid`).
 
-## Mapping (phase 1)
+## Mapping
 
 | MusicXML | Score IR |
 |---|---|
@@ -43,16 +43,34 @@ would overlap the voice's current chord (or join it with another length) goes to
 the first extra voice of the same part and staff where it fits, and is counted
 as a *split*.
 
-**Not imported (phase 1), counted in the report:** grace notes, articulations,
-ornaments, fermatas, arpeggios, slurs, glissandi, cue notes, text, rehearsal
-marks, chord symbols, D.C. / D.S. / coda jumps, unpitched percussion. Pickup
-bars are not represented (the music starts at `@0`; the preview's barlines are
-shifted).
+### Notations realized as sound (phase 2)
 
-**Phase 2** turns the sounding ones into sound: staccato and friends (length,
-velocity), grace notes (time taken from a neighbour), trills and turns (written
-out), arpeggios (staggered onsets), fermatas (tempo dip). That is where most
-overlap inside a voice is expected.
+Each has one fixed interpretation, counted under *realized as sound*:
+
+| Notation | Sound |
+|---|---|
+| staccato / staccatissimo / portato | the note's last tied segment sounds ½ / ¼ / ¾ of its length |
+| tenuto | full length (no change) |
+| accent / strong accent | velocity 100 / 110 (default 80) |
+| articulation on one note of a chord | applies to the whole chord (same voice and onset) |
+| grace notes (slashed, or a group) | a 32nd each, at most half the main note, taken from the **start** of the main note (and of its chord) |
+| appoggiatura (one unslashed grace) | half the main note (⅔ if dotted) |
+| `steal-time-following` | that share of the main note |
+| trill | principal and upper neighbour alternating in 32nds (an even count, at least 2) |
+| mordent / inverted mordent | principal, lower / upper neighbour (32nds, at most ¼ each), principal for the rest |
+| turn / inverted turn | upper–principal–lower–principal (inverted: lower first), a quarter of the note each |
+| neighbour notes | the next letter up or down, with the key signature's accidental, or the ornament's `<accidental-mark>` |
+| arpeggio | marked notes starting together (across voices and staves) start 1/64 apart, bottom up (top down if marked), all ending together |
+| fermata (on a note or rest) | tempo halved while it lasts, then restored; overlapping fermatas merge; one over a tempo change is left out |
+
+**Still not imported**, counted as skipped: slurs, fingering and other
+technical marks, glissandi, text, rehearsal marks, chord symbols, barline
+fermatas, D.C. / D.S. / coda jumps, cue notes, unpitched percussion, grace notes
+with no note after them. Pickup bars are not represented (the music starts at
+`@0`; the preview's barlines are shifted).
+
+**Splits are attributed** to where the note came from: `written`,
+`grace note`, `ornament` or `arpeggio`.
 
 ## Corpus results (21 pieces, 2026-12-11)
 
@@ -66,18 +84,32 @@ local). `cargo test -p calliope-musicxml corpus` imports every file there, or in
 importer report next to it, for comparing the previews and renders with the
 original scores (about 2 minutes for the 21 pieces).
 
-| | Count |
-|---|---|
-| notes imported | ≈ 41 000 (after repeats) |
-| **split for invariant 5** | **45** (31 overlaps in 6 files, 14 chord notes of another length in 4 files) |
-| staccato / accent / tenuto | 2 863 / 303 / 24 |
-| slurs | 2 577 |
-| cross-staff notes | 1 331 (Moonlight 1st and 3rd movements) |
-| grace notes | 397 |
-| arpeggios | 137 |
-| fermatas / trills | 44 / 55 |
-| `sf`, `fp`, `fz` read as levels | 158 |
+After phase 2: **46 583 notes, 106 voices.**
 
-So far the Score IR holds the sound of every piece; invariant 5 needed extra
-voices for 45 notes. The question of relaxing it (a voice whose notes may
-overlap) is decided after phase 2, with its numbers.
+| Moved to an extra voice (invariant 5) | Notes | Files |
+|---|---|---|
+| overlap from an arpeggio | 89 | 5 |
+| overlap, as written | 31 | 6 |
+| chord note of another length, as written | 26 | 4 |
+| from grace notes or ornaments | **0** | — |
+| **total** | **146 (0.3 %)** | |
+
+| Realized as sound | Count |
+|---|---|
+| staccato / staccatissimo / tenuto | 2 863 / 3 / 24 |
+| accent / strong accent | 303 / 2 |
+| grace notes / appoggiaturas | 396 / 1 |
+| trills / mordents / turns | 55 / 13 / 6 |
+| arpeggios | 40 |
+| fermatas | 44 |
+
+Grace notes cause no overlap because they take time from the start of their
+main note instead of sounding over it.
+
+**Decision: invariant 5 is kept** (`scoreir.md` §4): 0.3 % of notes need an
+extra voice, and the extra voice loses nothing in sound.
+
+**Preview fixes the corpus prompted** (`targets.md` §5): a dynamic is printed
+once per staff even when several voices carry it, and empty bars of a staff's
+second and later voices are invisible spacers, so split-off voices do not fill
+the staff with rests.

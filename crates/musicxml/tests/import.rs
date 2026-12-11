@@ -167,7 +167,7 @@ fn a_held_chord_note_moves_to_an_extra_voice() {
     let m = format!("{}{}{}", n("C4", 8, ""), n("E4", 16, "<chord/>"), n("D4", 8, ""));
     let i = run(&score(COMMON, &[&m]));
     assert_eq!(i.report.voices, 2);
-    assert_eq!(count(&i, Kind::Split, "chord note of a different length"), 1);
+    assert_eq!(count(&i, Kind::Split, "chord note of a different length (written)"), 1);
     let b = body(&i);
     assert!(b.contains(&"@0 1 2 E4".to_string()), "{b:?}");
     assert!(b.contains(&"@1/2 1/2 1 D4".to_string()), "{b:?}");
@@ -185,15 +185,112 @@ fn transposing_instrument_sounds_concert_pitch() {
 fn notation_only_content_is_reported() {
     let m = format!(
         "{}{}",
-        n("C4", 8, "<notations><articulations><staccato/></articulations><slur type=\"start\"/></notations>"),
-        "<note><grace/><pitch><step>D</step><octave>4</octave></pitch></note>"
+        n("C4", 8, "<notations><slur type=\"start\"/><technical><fingering>1</fingering></technical></notations>"),
+        n("E4", 8, "<notations><slur type=\"stop\"/></notations>")
     );
-    let m = format!("{m}{}", n("E4", 8, ""));
     let i = run(&score(COMMON, &[&m]));
-    assert_eq!(count(&i, Kind::Skipped, "articulations `staccato`"), 1);
-    assert_eq!(count(&i, Kind::Skipped, "notation `slur`"), 1);
-    assert_eq!(count(&i, Kind::Skipped, "grace note"), 1);
+    assert_eq!(count(&i, Kind::Skipped, "notation `slur`"), 2);
+    assert_eq!(count(&i, Kind::Skipped, "technical `fingering`"), 1);
     assert_eq!(i.report.notes, 2);
+}
+
+/// The notes of the score as `(at, dur, pitch, vel)` strings.
+fn notes(i: &Import) -> Vec<String> {
+    i.score.notes().map(|n| format!("{} {} {} {}", n.at, n.dur, n.pitch, n.vel)).collect()
+}
+
+fn notations(x: &str) -> String {
+    format!("<notations>{x}</notations>")
+}
+
+#[test]
+fn articulations_change_length_and_velocity() {
+    let m = format!(
+        "{}{}{}",
+        n("C4", 4, &notations("<articulations><staccato/></articulations>")),
+        n("D4", 4, &notations("<articulations><accent/><staccatissimo/></articulations>")),
+        n("E4", 8, &notations("<articulations><tenuto/></articulations>"))
+    );
+    let i = run(&score(COMMON, &[&m]));
+    assert_eq!(notes(&i), ["0 1/8 C4 80", "1/4 1/16 D4 100", "1/2 1/2 E4 80"]);
+    assert_eq!(count(&i, Kind::Realized, "staccato (half length)"), 1);
+}
+
+#[test]
+fn a_chord_shares_the_articulation_of_one_note() {
+    let m = format!(
+        "{}{}{}",
+        n("C4", 4, &notations("<articulations><staccato/><accent/></articulations>")),
+        n("E4", 4, "<chord/>"),
+        rest(12)
+    );
+    let i = run(&score(COMMON, &[&m]));
+    assert_eq!(notes(&i), ["0 1/8 C4 100", "0 1/8 E4 100"]);
+    assert_eq!(i.report.total(Kind::Split), 0);
+}
+
+#[test]
+fn staccato_shortens_the_end_of_a_tied_note() {
+    let m1 = format!("{}{}", rest(12), n("G4", 4, "<tie type=\"start\"/>"));
+    let m2 = format!("{}{}", n("G4", 4, &format!("<tie type=\"stop\"/>{}", notations("<articulations><staccato/></articulations>"))), rest(12));
+    let i = run(&score(COMMON, &[&m1, &m2]));
+    assert_eq!(notes(&i), ["3/4 3/8 G4 80"]);
+}
+
+#[test]
+fn grace_notes_take_time_from_the_next_note() {
+    // Acciaccatura before a quarter: a 32nd, taken from the quarter's start.
+    let accia = "<note><grace slash=\"yes\"/><pitch><step>D</step><octave>5</octave></pitch><voice>1</voice></note>";
+    // Appoggiatura before a half: takes half of it.
+    let appo = "<note><grace/><pitch><step>F</step><octave>5</octave></pitch><voice>1</voice></note>";
+    let m = format!("{accia}{}{}{appo}{}", n("C5", 4, ""), n("E4", 4, "<chord/>"), n("E5", 8, ""));
+    let i = run(&score(COMMON, &[&m]));
+    assert_eq!(
+        notes(&i),
+        ["0 1/32 D5 80", "1/32 7/32 E4 80", "1/32 7/32 C5 80", "1/4 1/4 F5 80", "1/2 1/4 E5 80"]
+    );
+    assert_eq!(i.report.total(Kind::Split), 0);
+}
+
+#[test]
+fn ornaments_become_notes_spelled_in_the_key() {
+    // G major: the F neighbour is F#, unless an accidental mark says
+    // otherwise (the turn's lower note is marked natural).
+    let g = "<key><fifths>1</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time>";
+    let m = format!(
+        "{}{}{}",
+        n("E5", 4, &notations("<ornaments><inverted-mordent/></ornaments>")),
+        n("G4", 4, &notations("<ornaments><turn/><accidental-mark placement=\"below\">natural</accidental-mark></ornaments>")),
+        n("A4", 8, &notations("<ornaments><trill-mark/></ornaments>"))
+    );
+    let i = run(&score(g, &[&m]));
+    let ns = notes(&i);
+    assert_eq!(&ns[..3], ["0 1/32 E5 80", "1/32 1/32 F#5 80", "1/16 3/16 E5 80"]);
+    assert_eq!(&ns[3..7], ["1/4 1/16 A4 80", "5/16 1/16 G4 80", "3/8 1/16 F4 80", "7/16 1/16 G4 80"]);
+    // Trill on a half note: 16 alternating 32nds, A4 B4 …
+    assert_eq!(ns.len(), 7 + 16);
+    assert_eq!(&ns[7..9], ["1/2 1/32 A4 80", "17/32 1/32 B4 80"]);
+}
+
+#[test]
+fn arpeggio_rolls_and_splits_the_voice() {
+    let arp = notations("<arpeggiate/>");
+    let m = format!("{}{}{}{}", n("C4", 8, &arp), n("E4", 8, &format!("<chord/>{arp}")), n("G4", 8, &format!("<chord/>{arp}")), rest(8));
+    let i = run(&score(COMMON, &[&m]));
+    assert_eq!(notes(&i), ["0 1/2 C4 80", "1/64 31/64 E4 80", "1/32 15/32 G4 80"]);
+    // Staggered notes overlap inside one voice: two extra voices.
+    assert_eq!(count(&i, Kind::Split, "overlaps the previous note of its voice (arpeggio)"), 2);
+    assert_eq!(i.report.voices, 3);
+}
+
+#[test]
+fn fermata_halves_the_tempo_while_it_lasts() {
+    let tempo = "<direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>100</per-minute></metronome></direction-type></direction>";
+    let m = format!("{tempo}{}{}{}", n("C4", 8, ""), n("D4", 4, &notations("<fermata/>")), n("E4", 4, ""));
+    let i = run(&score(COMMON, &[&m]));
+    let b = body(&i);
+    let tempos: Vec<&String> = b.iter().filter(|l| l.contains("tempo")).collect();
+    assert_eq!(tempos, ["@0 tempo 1/4 = 100", "@1/2 tempo 1/4 = 50", "@3/4 tempo 1/4 = 100"]);
 }
 
 /// A ZIP archive with stored (uncompressed) entries.
