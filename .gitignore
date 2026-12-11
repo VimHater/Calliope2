@@ -1,2 +1,4 @@
 /target
 *.tex
+# Third-party scores for importer tests: copyrighted arrangements, kept local.
+/corpus/

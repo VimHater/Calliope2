@@ -1,0 +1,16 @@
+[package]
+name = "calliope-musicxml"
+version = "0.1.0"
+edition = "2024"
+description = "MusicXML (.musicxml / .mxl) to Score IR importer"
+
+[dependencies]
+calliope = { path = "../.." }
+clap = { version = "4", features = ["derive"] }
+miniz_oxide = "0.9"
+num-rational = { version = "0.4", default-features = false, features = ["std"] }
+roxmltree = "0.21"
+
+[[bin]]
+name = "calliope-mxl"
+path = "src/main.rs"

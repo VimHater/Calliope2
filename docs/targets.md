@@ -195,6 +195,15 @@ equal `analysis::erase(score)` after tick rounding.
 
 ## 5. LilyPond (`lilypond/`) — phase 2
 
+**Role (decided 2026-12-10): a preview of what sounds.** This back end reads
+only the Score IR, which holds sound, not notation (`scoreir.md` §3). Pieces
+whose source uses staccato, grace notes, slurs, 8va or repeats come out with
+those lowered to their sound (a staccato quarter prints as a sixteenth and a
+rest). A faithful score will be engraved from the Music IR, which keeps the
+notation; that back end reuses `notation.rs` and the rhythm, pitch and dynamics
+code here. Until then this output is a check of the sound, and the place where
+rhythm spelling is developed.
+
 Produces `.ly` text. If the `lilypond` program is on `PATH`, the CLI can also run
 it to get `.pdf`/`.svg`/`.png` (official builds exist for Linux, macOS, Windows);
 otherwise it writes the `.ly` and says so.

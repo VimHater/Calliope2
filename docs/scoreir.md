@@ -197,6 +197,18 @@ matching drum names (`bd`, `sn`, `hh`).
 | MIDI ticks / samples | back-end units | MIDI / audio back ends |
 | Source location | diagnostics come from type checker & Music IR | — |
 
+**Notation lives above this IR (decided 2026-12-10).** The Score IR describes
+what *sounds*. Notation-only information — articulation marks, slurs, grace-note
+heads, clefs, 8va lines, repeat signs, pickup bars, cross-staff placement — is
+represented in the higher level (source and Music IR), which lowers each to its
+sound: staccato → a shorter note, a grace note → a short note taking time from
+its neighbour, a trill → its notes, 8va → the real pitches, a repeat → the music
+written out, a fermata → a tempo dip. A faithful score is engraved from the
+Music IR (`targets.md` §5); LilyPond output made from the Score IR is a
+*preview* of what sounds. The test of this IR is therefore that every piece's
+sound can be written in it (checked against real scores by the MusicXML
+importer), not that every notation feature has a line.
+
 ---
 
 ## 4. Invariants
@@ -412,12 +424,11 @@ This is a concrete theorem for the formal core and a property test in Rust
 ## 10. Deferred (not in v0)
 
 Add only when a back end needs it, each as one new control kind or one optional
-note field:
+note field. Notation-only features (articulation marks, grace-note heads, slurs,
+clefs, 8va, repeats) are **not** candidates: they live above this IR (§3).
 
 | Feature | Likely form |
 |---|---|
-| Articulation (staccato, accent) | note field `art=staccato` |
-| Grace notes | note with `dur=0` + `grace` flag |
 | Pan (stereo position) | `@t pan <voice> <0..127>` |
 | Pitch bend (bends, glissando, microtones) | `@t bend <voice> <cents>` |
 | Lyrics / rehearsal marks | `@t lyric <voice> "text"`, `@t mark "A"` |
