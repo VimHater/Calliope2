@@ -596,4 +596,7 @@ design:
 5. Scale degrees (`Line Degree`, decision 10): spelling, so that it does not
    collide with the fixed-do alias (`sol` is G there).
 6. The standard library's first contents (intervals, scales, `transpose`,
-   `invert`, `at`), likely ported from the Lean music-theory prototype.
+   `invert`, `at`). Prototyped in Lean in [`lean/`](../lean/): `Theory/` is
+   written in the Calliope subset of Lean (`lean/SUBSET.md`, checked by
+   `lean/check-subset.sh`) and ports unchanged; `Proofs/` holds its laws.
+   Started 2026-12-11 with pitches and spelled intervals.

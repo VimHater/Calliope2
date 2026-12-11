@@ -1,0 +1,13 @@
+name = "calliope-theory"
+version = "0.1.0"
+defaultTargets = ["Theory", "Proofs"]
+
+# The music-theory library, written in the subset of Lean that Calliope
+# accepts (SUBSET.md): it is meant to port to Calliope's standard library
+# unchanged.
+[[lean_lib]]
+name = "Theory"
+
+# Theorems about Theory. Lean-only: may use anything (tactics, Prop, ...).
+[[lean_lib]]
+name = "Proofs"
